@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | **English**
 
-![Version](https://img.shields.io/badge/version-1.1.0-2563eb)
+![Version](https://img.shields.io/badge/version-1.2.0-2563eb)
 
 A userscript for starting, creating and cloning AutoDL standard container instances when GPUs become available. Optional keepalive reduces the risk of losing stopped instances to AutoDL's retention limits.
 
@@ -28,7 +28,7 @@ Keepalive is off by default. Disable any other local or cloud keepalive jobs for
 ## GPU tasks
 
 - **Start an existing instance (抢开机)** — Select your instances and start the task. Instances running without a GPU are shut down before attempting GPU startup.
-- **Create a new instance (抢新实例)** — Choose regions, GPU models, GPU count, filters, and an image. Name and start the task. Each task creates one instance.
+- **Create a new instance (抢新实例)** — Drag the selected region names or use the arrows to put preferred regions first. The script ranks GPU models first, then regions. Choose the GPU count, filters, and image, then name and start the task. Each task creates one instance.
 - **Clone an instance (克隆)** — Select the clone option under 抢开机 to copy the system and data disks. The source instance is shut down first.
 
 ## Notifications and runtime
