@@ -10,6 +10,11 @@ const requestId = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/).describe('同一次�
 const text = z.string().trim().min(1).max(256).regex(/^[^\x00-\x1f\x7f]+$/);
 const command = z.string().max(32768).refine(s => s.trim() !== '' && !s.includes('\0'), '请提供非空前台命令');
 const minutes = z.int().min(1).max(1440);
+const prepare = z.strictObject({
+  command: command.describe('在无卡模式下前台下载权重或准备环境，失败须返回非零退出码'),
+  verify: command.describe('下载成功后独立执行的校验命令，须检查所需文件及完整性，失败返回非零退出码'),
+  runMinutes: minutes.describe('无卡阶段的总运行时限，包含下载和校验，单位为分钟')
+});
 const region = z.strictObject({ id: text, name: text, signs: z.array(text).min(1) });
 const image = z.strictObject({
   type: z.enum(['base', 'private']), uuid: text, name: text.optional(),
@@ -36,7 +41,7 @@ const target = z.discriminatedUnion('kind', [
 
 const tools = {
   status: {
-    description: '查看插件配对和任务队列。传 id 可查看单个任务进度及命令退出码。',
+    description: '查看插件配对和任务队列。传 id 可查看进度及命令退出码。stage 为 prepare（无卡准备）或 gpu（抢卡及执行），preparation 记录无卡准备结果。',
     inputSchema: z.strictObject({ id: id.optional() })
   },
   catalog: {
@@ -44,11 +49,13 @@ const tools = {
     inputSchema: z.strictObject({})
   },
   submit: {
-    description: '挂一个会产生费用的任务，仅在用户授权后调用。existing 抢开机，new 按限价抢新实例。batch 必须提供前台命令，退出后关机。interactive 等待 exec 和 finish。两种模式均须设置等待和运行时限。',
+    description: '仅在用户授权计费后提交。existing 抢开机，new 按限价抢新实例。仅 existing 可选 prepare，要求 v1.4.0 或更高版本插件在线。无卡阶段也计费，下载后独立校验，任一命令非零退出都不抢 GPU。无卡和 GPU 阶段分别设置运行时限。GPU 阶段 batch 执行前台命令后关机，interactive 等待 exec 和 finish。',
     inputSchema: z.strictObject({
       requestId, name: text, target, mode: z.enum(['batch', 'interactive']), command: command.optional(),
-      waitMinutes: minutes, runMinutes: minutes, confirmPaid: z.literal(true)
+      prepare: prepare.optional(), waitMinutes: minutes, runMinutes: minutes.describe('GPU 阶段的运行时限，单位为分钟'),
+      confirmPaid: z.literal(true)
     }).refine(p => (p.mode === 'batch') === (p.command !== undefined), '只有 batch 模式需要且必须提供 command')
+      .refine(p => !p.prepare || p.target.kind === 'existing', '无卡准备仅支持已关机的已有普通实例')
   },
   exec: {
     description: '在已就绪的 interactive 任务中异步执行一条远程前台命令。用 status 和 logs 检查结果，再决定下一步。',

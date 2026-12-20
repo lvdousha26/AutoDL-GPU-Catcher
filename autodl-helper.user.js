@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AutoDL 抢卡脚本
 // @namespace    autodl-card-helper
-// @version      1.3.0
+// @version      1.4.0
 // @homepageURL  https://github.com/lvdousha26/AutoDL-GPU-Catcher
 // @supportURL   https://github.com/lvdousha26/AutoDL-GPU-Catcher
 // @updateURL    none
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.3.0';
+  const VERSION = '1.4.0';
   const NAME = 'AutoDL 抢卡脚本';
   const KEY = 'autodl-helper-v1';
   const GiB = 1024 ** 3;
@@ -147,6 +147,9 @@
       duration: 1, num: c.gpuCount, expand_data_disk: disk } };
   }
   function isGpuRunning(row) { return row.status === 'running' && row.start_mode === 'gpu'; }
+  const isNonGpuRunning = row => row.status === 'running' && row.start_mode === 'non_gpu';
+  const nonGpuBusy = rows => rows.some(r => isNonGpuRunning(r) ||
+    (r.status === 'running' && (r.is_non_gpu === true || r.payload === 'non_gpu')));
   function cloneSourceConfig(source, snapshot, regions) {
     const machine = snapshot.machine_info_snapshot, image = snapshot.image;
     const region = groupRegions(regions).find(r => r.signs.includes(source.region_sign));
@@ -278,11 +281,14 @@
   const getKeeper = (s, account) => s.keepers?.find(k => k.account === account);
   const keeperBusy = (k, uuid) => !!uuid && (k?.cycle?.uuid === uuid || ((k?.enabled || k?.error) && k.uuids.includes(uuid)));
   const mcpKey = KEY + '-mcp';
-  function mcpReserved(account, uuid, name) {
-    if (typeof GM_getValue !== 'function') return false;
+  function mcpReservation(account) {
+    if (typeof GM_getValue !== 'function') return;
     const state = GM_getValue(mcpKey, null)?.state;
-    return !!state?.id && state.account === account && !['cancelled', 'stopped'].includes(state.phase) &&
-      ((uuid && state.uuid === uuid) || name === 'ADLH-MCP-' + state.id);
+    if (state?.id && state.account === account && !['cancelled', 'stopped'].includes(state.phase)) return state;
+  }
+  function mcpReserved(account, uuid, name) {
+    const state = mcpReservation(account);
+    return !!state && ((uuid && state.uuid === uuid) || name === 'ADLH-MCP-' + state.id);
   }
   const hasGpuTask = (s, account, uuid, name) => s.tasks.some(t => active(t) && t.account === account &&
     (t.instanceUuid === uuid || t.sourceUuid === uuid || (name && t.marker === name && !t.instanceUuid)));
@@ -305,8 +311,9 @@
     k.enabled = false;
     k.message = k.cycle ? '已停止后续保活，本轮仍将核实并关机，请保持页面打开' : '保活已停止';
   }
+  const confirmedNonGpu = row => isNonGpuRunning(row) && row.is_non_gpu !== false && row.payload !== 'gpu';
   function keeperSession(row, cycle, now) {
-    if (row.status !== 'running' || row.start_mode !== 'non_gpu' || row.is_non_gpu === false || row.payload === 'gpu')
+    if (!confirmedNonGpu(row))
       throw new Error('无法确认无卡运行模式');
     const startedAt = instanceTime(row.started_at), statusAt = instanceTime(row.status_at);
     const stamp = startedAt || statusAt;
@@ -446,7 +453,7 @@
           }
           await this.success(id, row); return;
         }
-        if (row.status === 'running' && row.start_mode === 'non_gpu') {
+        if (isNonGpuRunning(row)) {
           if (t.lastAction?.type === 'off' && this.now() - t.lastAction.at < 60_000) {
             await this.message(id, '等待无卡实例关机完成'); return;
           }
@@ -494,7 +501,10 @@
         if (new Set(rows.map(r => r.uuid)).size !== rows.length) throw new Error('实例列表存在重复记录');
         return rows;
       };
-      const busy = rows => rows.some(r => r.status === 'running' && r.start_mode === 'non_gpu');
+      const busy = rows => {
+        const mcp = mcpReservation(account);
+        return nonGpuBusy(rows) || (mcp?.stage === 'prepare' && mcp.requestedAt);
+      };
       let writing = false;
       try {
         if (!validDays(plan.days) || !plan.uuids.length || !plan.uuids.every(ordinary))
@@ -621,24 +631,30 @@
   }
 
   async function advanceMcp({ job, state, account, api, save, read, confirmOrder, now = Date.now }) {
-    const { id, target, action, expiresAt, runMs } = job;
+    const { id, target, action, expiresAt, runMs, stage = 'gpu', previousBoot } = job;
+    const prepare = stage === 'prepare', mode = prepare ? '无卡准备' : 'GPU';
+    const identity = prepare ? { id, stage } : { id };
     const marker = 'ADLH-MCP-' + id;
     const review = message => report('review', message);
     function report(phase, message) {
       Object.assign(state, { phase, message });
       save();
       const { uuid, boot } = state;
-      return { id, phase, message, uuid, boot, ...(phase === 'ready' ? state.row : {}) };
+      return { ...identity, phase, message, uuid, boot, ...(phase === 'ready' ? state.row : {}) };
     }
     if (!account || !id || (state.id && (state.id !== id || state.account !== account)))
-      return { id, phase: 'review', message: 'MCP 账号或任务不匹配，未操作实例' };
+      return { ...identity, phase: 'review', message: 'MCP 账号或任务不匹配，未操作实例' };
     if (!state.id) {
-      Object.assign(state, { id, account, kind: target.kind, uuid: target.uuid, phase: 'waiting' });
+      Object.assign(state, { id, account, kind: target.kind, uuid: target.uuid, phase: 'waiting', stage, previousBoot });
       if (!job.allowCreate) return review('本地任务记录缺失，禁止重发');
       save();
     }
-    if (['review', 'cancelled', 'stopped'].includes(state.phase)) return report(state.phase, state.message);
     const existing = target.kind === 'existing';
+    if ((state.stage ?? 'gpu') !== stage || !['prepare', 'gpu'].includes(stage) ||
+        (prepare && !existing) || state.previousBoot !== previousBoot ||
+        (previousBoot !== undefined && (!existing || prepare || !Number.isSafeInteger(previousBoot) || previousBoot <= 0)))
+      return review('MCP 准备阶段或启动记录不匹配');
+    if (['review', 'cancelled', 'stopped'].includes(state.phase)) return report(state.phase, state.message);
     if (!['existing', 'new'].includes(target.kind) || state.kind !== target.kind ||
         (existing && (!ordinary(state.uuid) || state.uuid !== target.uuid)) ||
         !['acquire', 'hold', 'stop'].includes(action) || !Number.isFinite(expiresAt) || !Number.isFinite(runMs) || runMs <= 0)
@@ -662,6 +678,9 @@
     const row = matches[0];
     if (row && (!ordinary(row.uuid) || (state.uuid && row.uuid !== state.uuid) || conflict(row)))
       return review('目标不符，或与普通任务、保活冲突');
+    const lastBoot = state.boot || previousBoot;
+    if (row?.status === 'shutdown' && lastBoot && instanceTime(row.started_at) > lastBoot)
+      return review('发现更新的启动记录，请核对实例后再继续');
     if (!state.requestedAt) {
       if (now() >= expiresAt) return report('cancelled', '抢卡等待已超时');
       if (!existing) {
@@ -671,18 +690,23 @@
         return pending(await mcpCreate({ job, account, api, state, save, now, rows, marker, confirmOrder }));
       }
       if (row?.status !== 'shutdown') return review('只允许启动原本已关机的普通实例');
+      if (prepare && (nonGpuBusy(rows) || getKeeper(read(), account)?.cycle))
+        return pending('无卡名额正被其他实例或保活任务占用');
       if (!await confirmOrder() || now() >= expiresAt) return pending('等待确认当前申请');
       state.stoppedAt = instanceTime(row.stopped_at);
       state.requestedAt = now();
       save();
-      try { await api.powerOn(state.uuid, account); }
+      try {
+        if (prepare) await api.powerOn(state.uuid, account, 'non_gpu');
+        else await api.powerOn(state.uuid, account);
+      }
       catch (e) {
         if (!(e instanceof ApiError && e.uncertain === false)) return review('未确认开机受理，请核对计费');
         delete state.requestedAt;
-        return pending('开机未受理，等待 GPU');
+        return pending('开机未受理，等待' + mode + '开机');
       }
       state.accepted = true;
-      return pending('等待 GPU 开机');
+      return pending('等待' + mode + '开机');
     }
 
     if (existing && !state.accepted) return review('开机申请中断，不能确认本次启动');
@@ -703,10 +727,11 @@
       return pending('等待实例状态更新');
     }
     const boot = instanceTime(row.started_at) || instanceTime(row.status_at);
-    if (!isGpuRunning(row) || row.is_non_gpu || row.payload === 'non_gpu' ||
+    const expectedMode = prepare ? confirmedNonGpu(row) : isGpuRunning(row) && !row.is_non_gpu && row.payload !== 'non_gpu';
+    if (!expectedMode || (previousBoot !== undefined && boot <= previousBoot) ||
         !boot || boot < (state.stoppedAt || 0) || boot < state.requestedAt - CLOCK_SKEW || boot > now() + CLOCK_SKEW ||
         (state.boot && state.boot !== boot) || instanceTime(row.stopped_at) > (state.stoppedAt || 0))
-      return review('无法确认本轮 GPU 启动记录，拒绝操作');
+      return review('无法确认本轮' + mode + '启动记录，拒绝操作');
     if (!state.boot && now() >= expiresAt) state.stop = true;
     state.boot = boot;
     if (state.offAt) return pending('已请求关机，等待读回');
@@ -726,7 +751,7 @@
           if (snapshot && (!snapshot.instance_uuid || snapshot.instance_uuid === row.uuid)) state.row = endpoint(snapshot);
         } catch { /* 不转发接口内容。队列拿不到 SSH 地址时请求安全关机。 */ }
       }
-      return report('ready', '本轮 GPU 已就绪');
+      return report('ready', '本轮' + mode + '已就绪');
     }
     state.stop = true;
     state.offAt = now();
@@ -1469,7 +1494,7 @@
     const enc = new TextEncoder(), nonce = uid();
     const key = await crypto.subtle.importKey('raw', enc.encode(binding.key),
       { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
-    const data = JSON.stringify({ client: binding.client, account: binding.account, sentAt: Date.now(), ...payload });
+    const data = JSON.stringify({ client: binding.client, account: binding.account, sentAt: Date.now(), prepareV1: true, ...payload });
     const bytes = (type, text) => enc.encode(type + '\n' + nonce + '\n' + text);
     const signature = await crypto.subtle.sign('HMAC', key, bytes('request', data));
     const hex = Array.from(new Uint8Array(signature), x => x.toString(16).padStart(2, '0')).join('');
@@ -1547,13 +1572,15 @@
     try {
       const confirmOrder = async () => {
         const current = await mcpRequest(link, { activeId: job.id });
-        return session().account === account && current.job?.id === job.id && current.job.action === 'acquire';
+        return session().account === account && current.job?.id === job.id && current.job.stage === job.stage &&
+          current.job.action === 'acquire';
       };
       const advance = job => advanceMcp({ job, state: link.state, account, api, save, read, confirmOrder });
       const report = await advance(job);
       if (report.phase === 'ready') {
         const next = await mcpRequest(link, { activeId: job.id, report });
-        if (next.job?.id === job.id && next.job.action === 'stop') link.report = await advance(next.job);
+        if (next.job?.id === job.id && next.job.stage === job.stage && next.job.action === 'stop')
+          link.report = await advance(next.job);
       } else link.report = report;
       save();
       mcpInfo.textContent = job.name + ' · ' + link.state.message;

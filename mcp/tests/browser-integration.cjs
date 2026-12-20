@@ -10,9 +10,9 @@ const { call } = require('../client.cjs');
 const { start, readKey } = require('../daemon.cjs');
 const { createQueue } = require('../queue.cjs');
 
-test('浏览器配对后批处理抢开机，交互任务抢新实例，分别核对关机', { timeout: 60000 }, async t => {
+test('浏览器配对后无卡下载并校验，再抢原实例 GPU 执行批处理，交互任务抢新实例', { timeout: 60000 }, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodl-mcp-browser-'));
-  const commands = [], writes = [], errors = [];
+  const steps = [], errors = [];
   let server, browser, queue;
   t.after(async () => {
     try { await browser?.close(); }
@@ -24,8 +24,10 @@ test('浏览器配对后批处理抢开机，交互任务抢新实例，分别�
   });
   server = await start({ dir, listenPort: 0, createQueue: () => {
     queue = createQueue({ dir, run: async ({ command, host, port, onOutput }) => {
-      commands.push({ command, host, port });
-      onOutput('测试输出\n');
+      const row = rows.find(r => r.proxy_host === host && r.ssh_port === port);
+      const task = command.match(/test-script-([a-z]+)/)?.[1];
+      steps.push(['ssh', task, row?.uuid, row?.status, row?.start_mode, port]);
+      onOutput('测试输出-' + task + '\n');
       return { exitCode: 0 };
     } });
     return queue;
@@ -39,6 +41,11 @@ test('浏览器配对后批处理抢开机，交互任务抢新实例，分别�
   const ssh = { proxy_host: 'connect.test.seetacloud.com', ssh_port: 12345, ssh_password: 'not-for-mcp' };
   const rows = [{ ...ssh, uuid: 'test-existing', name: '原实例', status: 'shutdown',
     stopped_at: new Date(Date.now() - 3600000).toISOString(), req_gpu_amount: 1 }];
+  let lastChange = 0, pendingShutdown;
+  function timestamp() {
+    lastChange = Math.max(Date.now(), lastChange + 1);
+    return new Date(lastChange).toISOString();
+  }
   const arch = { chip_corp: 'nvidia', cpu_arch: 'x86' };
   const sku = 'RTX 4090';
   const pagePath = 'https://www.autodl.com/console/instance/list';
@@ -48,7 +55,12 @@ test('浏览器配对后批处理抢开机，交互任务抢新实例，分别�
     const body = req.postDataJSON();
     let data;
     switch (url.pathname) {
-      case '/api/v1/instance': data = { list: rows, result_total: rows.length }; break;
+      case '/api/v1/instance':
+        if (pendingShutdown) {
+          steps.push(['read', pendingShutdown.uuid, pendingShutdown.status]);
+          pendingShutdown = undefined;
+        }
+        data = { list: rows, result_total: rows.length }; break;
       case '/api/v1/region/list': data = [{ data_center: 'bj', region_name: '北京', region_sign: 'bj1', visible: 'all', used_for: 'all' }]; break;
       case '/api/v1/machine/gpu_type': data = [{ ...arch, gpu_name: sku }]; break;
       case '/api/v1/image/all': data = [{ label_name: '测试', children: [{ label_name: { ...arch, uuid: 'base-1', v: '12.4' } }] }]; break;
@@ -59,16 +71,23 @@ test('浏览器配对后批处理抢开机，交互任务抢新实例，分别�
         { product_type: 'instance', origin_price: 2200, total_reduction: 220 }] }; break;
       case '/api/v1/order/instance/create/payg':
         data = 'test-new';
-        writes.push(['create', data]);
+        steps.push(['create', data]);
         rows.push({ ...ssh, ssh_port: 12346, uuid: data, name: body.instance_info.instance_name,
-          machine_id: 'machine1', started_at: new Date().toISOString(), status: 'running', start_mode: 'gpu' }); break;
+          machine_id: 'machine1', started_at: timestamp(), status: 'running', start_mode: 'gpu' }); break;
       case '/api/v1/instance/power_on':
       case '/api/v1/instance/power_off': {
         const row = rows.find(r => r.uuid === body.instance_uuid);
         const on = url.pathname.endsWith('power_on');
-        writes.push([on ? 'on' : 'off', body.instance_uuid]);
-        Object.assign(row, { status: on ? 'running' : 'shutdown', start_mode: 'gpu',
-          [on ? 'started_at' : 'stopped_at']: new Date().toISOString() });
+        if (on) {
+          steps.push(['on', body.instance_uuid, body.payload]);
+          // 第二次开机使用不同 SSH 端口，防止沿用已关机的无卡会话。
+          Object.assign(row, { status: 'running', started_at: timestamp(), start_mode: body.payload || 'gpu',
+            ssh_port: body.payload === 'non_gpu' ? ssh.ssh_port : 12347 });
+        } else {
+          steps.push(['off', body.instance_uuid, row.start_mode]);
+          Object.assign(row, { status: 'shutdown', stopped_at: timestamp() });
+          pendingShutdown = row;
+        }
         data = null; break;
       }
       default: errors.push('意外访问 ' + url.pathname); return route.abort();
@@ -84,13 +103,13 @@ test('浏览器配对后批处理抢开机，交互任务抢新实例，分别�
       assert.equal(url, 'http://127.0.0.1:17836/sync');
       assert.equal(method, 'POST');
       const payload = JSON.stringify({ data, headers });
-      for (const privateText of [pair, 'not-for-mcp', 'test-browser-session']) {
+      for (const privateText of [pair, 'not-for-mcp', 'test-browser-session', 'test-script-']) {
         assert.ok(!payload.includes(privateText), '不应把配对码、SSH 密码或登录凭证发给队列');
       }
       const res = await fetch('http://127.0.0.1:' + listenPort + '/sync', { method, headers, body: data, redirect: 'error' });
       const responseText = await res.text();
       assert.equal(res.status, 200, '队列拒绝同步 ' + res.status);
-      assert.ok(!responseText.includes('test-script-'), '脚本内容不应发送到浏览器');
+      assert.ok(!responseText.includes('test-script-') && !responseText.includes(pair), '命令或配对码不应发送到浏览器');
       return { status: res.status, responseText, finalUrl: url,
         responseHeaders: [...res.headers].map(([k, v]) => k + ': ' + v).join('\r\n') };
     } catch (error) { errors.push(error.message); throw error; }
@@ -128,22 +147,34 @@ test('浏览器配对后批处理抢开机，交互任务抢新实例，分别�
   const waitFor = (id, status) => syncUntil(() => rpc('status', { id }), r => r.status === status);
   const shared = { confirmPaid: true, waitMinutes: 5, runMinutes: 10 };
   const batch = await rpc('submit', { ...shared, requestId: 'first', mode: 'batch', name: '离线批处理',
+    prepare: { command: 'test-script-download', verify: 'test-script-verify', runMinutes: 4 },
     target: { kind: 'existing', uuid: rows[0].uuid }, command: 'test-script-batch' });
-  assert.equal((await waitFor(batch.id, 'succeeded')).exitCode, 0);
-  assert.equal((await rpc('logs', { id: batch.id })).text, '测试输出\n');
+  assert.equal(batch.stage, 'prepare');
+  const result = await waitFor(batch.id, 'succeeded');
+  assert.equal(result.stage, 'gpu');
+  assert.equal(result.exitCode, 0);
+  assert.match((await rpc('logs', { id: batch.id })).text, /测试输出-download[\s\S]*测试输出-verify[\s\S]*测试输出-batch/);
   assert.equal(rows[0].status, 'shutdown');
+  assert.deepEqual(steps.splice(0), [
+    ['on', 'test-existing', 'non_gpu'],
+    ['ssh', 'download', 'test-existing', 'running', 'non_gpu', 12345],
+    ['ssh', 'verify', 'test-existing', 'running', 'non_gpu', 12345],
+    ['off', 'test-existing', 'non_gpu'], ['read', 'test-existing', 'shutdown'],
+    ['on', 'test-existing', undefined],
+    ['ssh', 'batch', 'test-existing', 'running', 'gpu', 12347],
+    ['off', 'test-existing', 'gpu'], ['read', 'test-existing', 'shutdown']
+  ]);
   const { id } = await rpc('submit', { ...shared, requestId: 'second', mode: 'interactive', name: '离线交互',
     target: { kind: 'new', config: { gpus: [sku], gpuCount: 1, regions: catalog.regions, image: catalog.images[0], maxGpuPriceYuan: 2 } } });
   await waitFor(id, 'ready');
-  assert.equal(commands.length, 1);
+  assert.deepEqual(steps, [['create', 'test-new']]);
   await rpc('exec', { id, requestId: 'step-1', command: 'test-script-interactive' });
   assert.equal((await waitFor(id, 'ready')).exitCode, 0);
   assert.equal(rows[1].status, 'running');
   await rpc('finish', { id, success: true });
   await waitFor(id, 'succeeded');
   assert.equal(rows[1].status, 'shutdown');
-  assert.deepEqual(commands, [{ command: 'test-script-batch', host: ssh.proxy_host, port: 12345 },
-    { command: 'test-script-interactive', host: ssh.proxy_host, port: 12346 }]);
-  assert.deepEqual(writes, [['on', 'test-existing'], ['off', 'test-existing'], ['create', 'test-new'], ['off', 'test-new']]);
+  assert.deepEqual(steps, [['create', 'test-new'], ['ssh', 'interactive', 'test-new', 'running', 'gpu', 12346],
+    ['off', 'test-new', 'gpu'], ['read', 'test-new', 'shutdown']]);
   assert.deepEqual(errors, []);
 });

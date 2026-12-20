@@ -2,13 +2,13 @@
 
 **简体中文** | [English](README.en.md)
 
-![Version](https://img.shields.io/badge/version-1.3.0-2563eb)
+![Version](https://img.shields.io/badge/version-1.4.0-2563eb)
 
 在 AutoDL 控制台抢开机、创建或克隆普通容器实例。还可以为长期关机的实例开启**无卡保活**，降低实例因连续关机而被释放的风险。
 
 ## Codex MCP（可选）
 
-通过[本地 MCP 服务](docs/CODEX-MCP.md)排队抢新实例或为已有实例抢开机。可批量运行一段前台脚本，也可让 Codex 分步执行命令并主动结束。插件核对本轮启动记录后申请关机。默认关闭，需保持浏览器登录，断线或休眠可能延迟关机。
+通过[本地 MCP 服务](docs/CODEX-MCP.md)排队抢新实例或为已有实例抢开机。已有实例可先无卡下载并校验权重，确认关机后再抢同一实例的 GPU。支持后台脚本和 Codex 分步操作。插件核对本轮启动记录后申请关机。默认关闭，需保持浏览器登录，断线或休眠可能延迟关机。
 
 ## 安装
 

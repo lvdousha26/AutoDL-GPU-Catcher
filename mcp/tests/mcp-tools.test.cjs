@@ -16,6 +16,7 @@ const config = {
   maxGpuPriceYuan: 2.15
 };
 const fresh = overrides => ({ ...batch, target: { kind: 'new', config: { ...config, ...overrides } } });
+const prepare = { command: 'python download.py', verify: 'sha256sum -c weights.sha256', runMinutes: 30 };
 
 test('submit 仅接受显式计费确认、有界时间和适合当前模式的命令', () => {
   assert.deepEqual(validate('submit', batch), batch);
@@ -27,6 +28,20 @@ test('submit 仅接受显式计费确认、有界时间和适合当前模式的�
   ]) assert.throws(() => validate('submit', { ...batch, ...invalid }));
   const { command, ...interactive } = { ...batch, mode: 'interactive' };
   assert.deepEqual(validate('submit', interactive), interactive);
+});
+
+test('无卡准备仅适用于已有实例，批处理与交互均要求独立校验和准备时限', () => {
+  const { command, ...interactive } = { ...batch, mode: 'interactive' };
+  for (const task of [batch, interactive]) {
+    const input = { ...task, prepare };
+    assert.deepEqual(validate('submit', input), input);
+    assert.throws(() => validate('submit', { ...input, target: fresh().target }), /仅支持已关机/);
+    for (const invalid of [
+      { command: undefined }, { verify: undefined }, { runMinutes: undefined },
+      { command: ' ' }, { verify: '\0' }, { verify: 'x'.repeat(32769) },
+      { runMinutes: 0 }, { runMinutes: 1.2 }, { runMinutes: 1441 }, { skipVerify: true }
+    ]) assert.throws(() => validate('submit', { ...task, prepare: { ...prepare, ...invalid } }));
+  }
 });
 
 test('新实例必须提供有效地区、镜像和正数价格上限，沿用插件驱动和价格校验', () => {
@@ -67,6 +82,9 @@ test('通过 SDK 客户端列出并调用八个工具，不合法的输入不会
   await server.connect(a);
   await client.connect(b);
   const { tools } = await client.listTools();
+  const schema = tools.find(t => t.name === 'autodl_submit').inputSchema;
+  assert.deepEqual(schema.properties.prepare.required.sort(), ['command', 'runMinutes', 'verify']);
+  assert.ok(!schema.required.includes('prepare'));
   const ops = { status: {}, catalog: {}, submit: fresh(), exec: { id, requestId: 'step-1', command: 'pwd' },
     finish: { id, success: true }, cancel: { id }, acknowledge: { id, checked: true }, logs: { id } };
   assert.deepEqual(tools.map(tool => tool.name).sort(), Object.keys(ops).map(op => 'autodl_' + op).sort());
@@ -81,5 +99,10 @@ test('通过 SDK 客户端列出并调用八个工具，不合法的输入不会
   assert.ok(!JSON.stringify(rejected).includes(batch.command));
   const unchecked = await client.callTool({ name: 'autodl_acknowledge', arguments: { id, checked: false } });
   assert.equal(unchecked.isError, true);
+  const invalidPrepare = await client.callTool({ name: 'autodl_submit', arguments: { ...fresh(), prepare } });
+  assert.equal(invalidPrepare.isError, true);
   assert.equal(calls.length, Object.keys(ops).length);
+  const prepared = await client.callTool({ name: 'autodl_submit', arguments: { ...batch, prepare } });
+  assert.ok(!prepared.isError);
+  assert.deepEqual(calls.at(-1), ['submit', { ...batch, prepare }]);
 });

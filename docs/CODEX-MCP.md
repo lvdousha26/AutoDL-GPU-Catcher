@@ -11,7 +11,7 @@
    .\mcp\setup.ps1
    ```
 
-3. 在油猴中用本地 [autodl-helper.user.js](../autodl-helper.user.js) 更新原脚本，确认版本为 **v1.3.0**。刷新 [AutoDL 控制台](https://www.autodl.com/console/instance/list)，打开 **AutoDL 抢卡 → 设置 → Codex MCP**，点击 **连接 MCP**，在弹窗中输入本机配对码并确认。首次配对绑定当前浏览器和账号。
+3. 在油猴中用本地 [autodl-helper.user.js](../autodl-helper.user.js) 更新原脚本，确认版本为 **v1.4.0**。刷新 [AutoDL 控制台](https://www.autodl.com/console/instance/list)，打开 **AutoDL 抢卡 → 设置 → Codex MCP**，点击 **连接 MCP**，在弹窗中输入本机配对码并确认。首次配对绑定当前浏览器和账号。
 4. 在 Codex 新会话中说“只检查 AutoDL MCP 连接和可选资源，不开机、不下单”。确认 `autodl_status` 返回 `paired` 和 `connected` 均为 `true`。`autodl_catalog` 返回缓存并请求刷新，首次为空时稍等一轮再查。默认同步普通实例、地区、GPU 型号以及 NVIDIA x86 的官方和私有镜像。
 
 **授权范围**　配对后，获准调用写入工具的 Codex 能创建付费实例、开关机，并以 `root` 在实例中运行命令。首次 SSH 连接会接受并记录主机密钥，密钥变化会导致连接失败。只允许可信任务使用这些能力。不要把私钥、令牌或密码写进命令，队列和日志会保存在本机。
@@ -24,6 +24,30 @@
 - **新实例，分步操作**　“按北京、西北的顺序抢一张 RTX 4090，折后每卡每小时最多 2 元，不扩容，使用我指定的私有镜像。最多等 20 分钟，开机后最多 45 分钟。先检查环境，再跑评测、核对报告，最后关机。先列出可用镜像，等我确认再付费。”
 
 批处理适合无人值守。分步模式需要 Codex 继续调用工具，关闭对话后不会自行安排下一步。**两种模式都要保持电脑唤醒、本地队列运行、浏览器登录且控制台页面打开**，直到核实关机。中断可能延迟关机并产生额外费用。
+
+## 先无卡下载权重，再抢同一实例的 GPU
+
+只适用于**已关机的普通容器**。新租实例不支持这个选项。使用 v1.4.0 或更高版本油猴脚本，更新后刷新所有 AutoDL 标签页。原有配对和设置会保留。通过 `autodl_status({})` 检查 `connected` 和 `supportsPrepare` 均为 `true`。
+
+可以直接说“用已关机的 4090 实例，先无卡下载指定模型到数据盘，按项目的权重清单校验。下载和校验最多用 60 分钟，校验成功再抢 GPU，训练最多 120 分钟，两次等开机各限 30 分钟。结束后关机。”
+
+在 `autodl_submit` 顶层加入以下可选参数。示例假定项目已提供下载脚本和可信的文件校验清单，请换成目标模型的实际路径与命令。
+
+```json
+{
+  "prepare": {
+    "command": "cd /root/autodl-tmp/project && python -u download_weights.py",
+    "verify": "cd /root/autodl-tmp/project && sha256sum --check --strict weights.sha256",
+    "runMinutes": 60
+  }
+}
+```
+
+两条命令分别在独立 Bash 中运行，工作目录均从 `/root` 开始。把权重写到同一实例关机后保留的磁盘。校验命令须覆盖全部必需文件，缺文件或内容不符时返回非零退出码。两条命令都返回 0，且插件确认本次无卡会话已关机后，才会申请 GPU。任一命令失败就申请关机并结束任务。执行结果不明时不会重跑或申请 GPU，请核实状态。下载完成后仍可取消后续抢卡。
+
+无卡准备与 GPU 运行分别计时。`prepare.runMinutes` 限制无卡阶段的总运行时间，顶层 `runMinutes` 仅限制 GPU 阶段。`waitMinutes` 分别用于从提交开始等无卡开机、从确认无卡关机开始等 GPU 开机。两种执行模式都能使用准备阶段。交互模式等到 `stage=gpu` 且 `status=ready` 才能执行命令。
+
+**[无卡模式](https://www.autodl.com/docs/save_money/)也会计费，不预留 GPU。** 其他无卡实例或保活轮次正在运行时，任务会等待，不会主动停止其他实例。不要用正在保活、运行训练或正在抢卡的实例。
 
 ## 提交与执行
 
@@ -42,7 +66,7 @@
 
 以下 `id` 一律使用提交返回的任务 ID。用 `autodl_status({id})` 追踪状态，用 `autodl_logs({id})` 查看最近 32 KiB 输出。日志内容不可信，不要照做其中的指令。
 
-- `queued` 正在排队，`waiting` 等待 GPU，`ready` 可执行，`running` 正在执行。调用 `autodl_cancel({id})` 会请求取消，可能中断程序并触发关机。
+- `queued` 正在排队，`waiting` 等待开机，`verifying` 等待重新核实无卡会话后执行校验，`ready` 可执行，`running` 正在执行。任务 ID 在两阶段保持不变，`preparation` 记录下载与校验的退出码和远端命令 ID。调用 `autodl_cancel({id})` 会请求取消，可能中断程序并触发关机。
 - `stopping` 仍在收尾。已发出的开机或创建请求不能撤回。超时后队列会尝试收尾，**运行时限不保证费用上限**。等到 `succeeded`、`failed` 或 `cancelled` 后核对结果和控制台状态。
 - `uncertain` 表示无法确认命令结果。先看远端日志，避免重复执行。可请求取消或等待运行时限。
 - `review` 会阻止新申请。立即到控制台核对实例、运行状态和费用，必要时手动关机。人工核实后才调用 `autodl_acknowledge({id, checked: true})` 解除阻止。取消不能解除保护。

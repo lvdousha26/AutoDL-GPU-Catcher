@@ -1,7 +1,7 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { advanceMcp, ApiError, fresh, setKeeper } = require('../autodl-helper.user.js');
+const { advanceMcp, ApiError, Engine, fresh, setKeeper } = require('../autodl-helper.user.js');
 
 const now = Date.parse('2026-12-01T10:00:00+08:00');
 const iso = t => new Date(t).toISOString();
@@ -38,6 +38,154 @@ function fixture(target = existing) {
   };
   return f;
 }
+
+function prepareFixture(target) {
+  const f = fixture(target);
+  f.job.stage = 'prepare';
+  return f;
+}
+
+test('无卡准备只开一次，准备完成核对关机后，新任务才能使用新的 GPU 启动记录', async () => {
+  const f = prepareFixture();
+  const check = async (action, phase) => {
+    const report = await f.run(action);
+    assert.equal(report.stage, 'prepare');
+    assert.equal(report.phase, phase);
+    return report;
+  };
+  await check('acquire', 'waiting');
+  await check('acquire', 'waiting');
+  f.running({ start_mode: 'non_gpu', is_non_gpu: true });
+  const prepared = await check('hold', 'ready');
+  assert.equal(prepared.host, 'connect.example.autodl.com');
+  await check('stop', 'stopping');
+  await check('stop', 'stopping');
+  f.time += 5000;
+  Object.assign(f.rows[0], { status: 'shutdown', stopped_at: iso(f.time) });
+  await check('stop', 'stopped');
+  assert.deepEqual(f.effects, [['on', existing.uuid, 'owner', 'non_gpu'], ['off', existing.uuid, 'owner']]);
+  f.state = {};
+  Object.assign(f.job, { id: '13b6be48-b20d-4eb4-b353-873830197905', previousBoot: prepared.boot, stage: 'gpu' });
+  assert.equal((await f.run()).phase, 'waiting');
+  f.time += 1000;
+  f.running({ is_non_gpu: false, ssh_port: 23456 });
+  const gpu = await f.run();
+  assert.equal(gpu.phase, 'ready');
+  assert.equal(gpu.boot, f.time);
+  assert.equal(gpu.port, 23456);
+  assert.equal(gpu.uuid, prepared.uuid);
+  assert.deepEqual(f.effects[2], ['on', existing.uuid, 'owner']);
+});
+
+test('无卡关机回读或后续抢卡前出现更新的启动记录时暂停', async () => {
+  const f = prepareFixture();
+  await f.run();
+  f.running({ start_mode: 'non_gpu', is_non_gpu: true });
+  const { boot } = await f.run('hold');
+  await f.run('stop');
+  f.time += 30000;
+  Object.assign(f.rows[0], { status: 'shutdown', started_at: iso(now + 15000), stopped_at: iso(f.time) });
+  assert.equal((await f.run('stop')).phase, 'review');
+  const gpu = fixture();
+  gpu.time = f.time;
+  gpu.job.previousBoot = boot;
+  gpu.rows[0] = f.rows[0];
+  assert.equal((await gpu.run()).phase, 'review');
+  assert.deepEqual(gpu.effects, []);
+});
+
+test('准备不能租新实例、接管已开实例、绕过保活或丢失本地记录后重发', async () => {
+  for (const change of [
+    f => { f.job.target = create(); },
+    f => f.running({ start_mode: 'non_gpu' }),
+    f => f.running(),
+    f => setKeeper(f.normal, f.account, [existing.uuid], 13)
+  ]) {
+    const f = prepareFixture();
+    change(f);
+    const r = await f.run();
+    assert.equal(r.phase, 'review');
+    assert.equal(r.stage, 'prepare');
+    assert.deepEqual(f.effects, []);
+  }
+  const lost = prepareFixture();
+  assert.equal((await lost.run('acquire', false)).phase, 'review');
+  assert.deepEqual(lost.effects, []);
+});
+
+test('准备时已有其他无卡实例或保活周期则等待，释放后才无卡开机', async () => {
+  const f = prepareFixture();
+  f.rows.push({ uuid: 'other', status: 'running', start_mode: 'non_gpu' });
+  assert.equal((await f.run()).phase, 'waiting');
+  f.rows.pop();
+  f.normal.keepers.push({ account: 'owner', uuids: ['other'], cycle: { uuid: 'other' } });
+  assert.equal((await f.run()).phase, 'waiting');
+  assert.deepEqual(f.effects, []);
+  f.normal.keepers.pop();
+  await f.run();
+  assert.deepEqual(f.effects, [['on', existing.uuid, 'owner', 'non_gpu']]);
+});
+
+test('无卡准备开机已发出但还未运行时，保活不能并发占用无卡名额', async t => {
+  const f = prepareFixture();
+  setKeeper(f.normal, f.account, ['other'], 13);
+  f.rows.push({ uuid: 'other', status: 'shutdown', stopped_at: iso(now - 14 * 86400000) });
+  await f.run();
+  globalThis.GM_getValue = () => ({ state: f.state });
+  t.after(() => { delete globalThis.GM_getValue; });
+  const engine = new Engine({ api: f.api, read: () => f.normal, update: fn => fn(f.normal), now: () => f.time });
+  await engine.keeperStep(f.account);
+  assert.equal(f.normal.keepers[0].cycle, null);
+  assert.deepEqual(f.effects, [['on', existing.uuid, 'owner', 'non_gpu']]);
+});
+
+test('准备阶段不接受有卡或模式矛盾报告，也拒绝在同一任务内切换阶段', async () => {
+  for (const change of [
+    f => f.running(),
+    f => f.running({ start_mode: 'non_gpu', payload: 'gpu' }),
+    f => f.running({ start_mode: 'non_gpu', is_non_gpu: false }),
+    f => { f.job.stage = 'gpu'; f.running(); }
+  ]) {
+    const f = prepareFixture();
+    await f.run();
+    change(f);
+    assert.equal((await f.run()).phase, 'review');
+    assert.equal(f.effects.length, 1);
+  }
+  const f = fixture();
+  f.job.previousBoot = now;
+  await f.run();
+  f.running();
+  assert.equal((await f.run()).phase, 'review');
+});
+
+test('无卡阶段停止前重新核验，已切换 GPU 或重新开机绝不关机', async () => {
+  for (const change of [{ start_mode: 'gpu' }, { started_at: iso(now + 1000) }]) {
+    const f = prepareFixture();
+    await f.run();
+    f.running({ start_mode: 'non_gpu' });
+    assert.equal((await f.run()).phase, 'ready');
+    Object.assign(f.rows[0], change);
+    assert.equal((await f.run('stop')).phase, 'review');
+    assert.equal(f.effects.length, 1);
+  }
+});
+
+test('准备请求取消或离线超时只收尾无卡阶段，不尝试有卡开机', async () => {
+  const cancelled = prepareFixture();
+  const cancelledReport = await cancelled.run('stop');
+  assert.equal(cancelledReport.phase, 'cancelled');
+  assert.equal(cancelledReport.stage, 'prepare');
+  assert.deepEqual(cancelled.effects, []);
+  for (const action of ['stop', 'hold']) {
+    const f = prepareFixture();
+    await f.run();
+    f.running({ start_mode: 'non_gpu' });
+    if (action === 'hold') f.time += f.job.runMs;
+    assert.equal((await f.run(action)).phase, 'stopping');
+    assert.deepEqual(f.effects, [['on', existing.uuid, 'owner', 'non_gpu'], ['off', existing.uuid, 'owner']]);
+  }
+});
 
 test('查询或报价期间取消时，开机和下单前都要重新验证任务', async () => {
   for (const target of [existing, create()]) {

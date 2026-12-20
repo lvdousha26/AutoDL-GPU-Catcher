@@ -2,13 +2,13 @@
 
 [简体中文](README.md) | **English**
 
-![Version](https://img.shields.io/badge/version-1.3.0-2563eb)
+![Version](https://img.shields.io/badge/version-1.4.0-2563eb)
 
 A userscript for starting, creating and cloning AutoDL standard container instances when GPUs become available. Optional keepalive reduces the risk of losing stopped instances to AutoDL's retention limits.
 
 ## Optional Codex MCP
 
-The [local MCP service](docs/CODEX-MCP.md) can queue a GPU startup or a new instance, run a foreground script or a series of commands over SSH, and shut down the same session. Pairing is off by default. Keep the AutoDL tab open and check the console after interruptions.
+The [local MCP service](docs/CODEX-MCP.md) can queue a GPU startup or a new instance, run a foreground script or a series of commands over SSH, and shut down the same session. For a stopped instance, you can download and verify weights in a GPU-free session first. The queue waits for shutdown confirmation before requesting a GPU on the same instance. Pairing is off by default. Keep the AutoDL tab open and check the console after interruptions.
 
 ## Installation
 

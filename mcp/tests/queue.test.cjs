@@ -34,14 +34,18 @@ function fixture(t, run = async () => ({ exitCode: 0 })) {
   const endpoint = { host: 'connect.test.seetacloud.com', port: 12345 };
   const report = (phase, details = {}) => sync({ id, phase, ...session, ...(phase === 'ready' && endpoint), ...details });
   function acquire(options) {
+    if (options?.prepare) pair.prepareV1 = true;
     sync();
     id = submit(options).id;
     const { job } = sync();
-    assert.equal(job.id, id);
+    if (options?.prepare) {
+      assert.notEqual(job.id, id);
+      assert.equal(job.stage, 'prepare');
+    } else assert.equal(job.id, id);
     assert.equal(job.action, 'acquire');
     return id;
   }
-  return { calls, rpc, sync, submit, acquire, report, restart, status: () => rpc('status'),
+  return { calls, rpc, sync, submit, acquire, report, restart, firstBoot: now, status: () => rpc('status'),
     advance: minutes => { now += minutes * MINUTE; } };
 }
 
@@ -245,4 +249,174 @@ test('执行中重启后保留不确定状态，对相同启动记录不再下�
   await flush();
   assert.equal(f.status().status, 'uncertain');
   assert.equal(f.calls.length, 1);
+});
+
+const prepare = { command: 'python download.py', verify: 'python verify.py', runMinutes: 2 };
+function prepared(t, run, options = {}) {
+  const f = fixture(t, run);
+  const id = f.acquire({ ...options, prepare });
+  const { job } = f.sync();
+  assert.equal(job.target.uuid, existing.uuid);
+  assert.equal(job.runMs, prepare.runMinutes * MINUTE);
+  for (const command of [prepare.command, prepare.verify]) assert.ok(!JSON.stringify(job).includes(command));
+  const prep = (phase, details) => f.report(phase, { id: job.id, stage: 'prepare', ...details });
+  async function download() {
+    prep('ready');
+    await flush();
+    assert.equal(f.calls.length, 1);
+    assert.ok(f.calls[0].command.includes(prepare.command));
+  }
+  async function verify() {
+    prep('ready');
+    await flush();
+    assert.equal(f.calls.length, 2);
+    assert.ok(f.calls[1].command.includes(prepare.verify));
+    assert.equal(prep('ready').job.action, 'stop');
+  }
+  return { ...f, id, prep, download, verify };
+}
+
+test('旧插件不能申请或接收无卡任务，幂等重试必须保留完整的准备配置', t => {
+  const f = fixture(t);
+  f.sync();
+  assert.throws(() => f.submit({ prepare }));
+  f.sync(undefined, { prepareV1: true });
+  const { id } = f.submit({ prepare });
+  assert.equal(f.submit({ prepare }).id, id);
+  assert.throws(() => f.submit());
+  assert.throws(() => f.submit({ prepare: { ...prepare, verify: 'true' } }));
+  assert.equal(f.sync().job, null);
+  const { job } = f.sync(undefined, { prepareV1: true });
+  assert.equal(job.stage, 'prepare');
+  assert.equal(job.allowCreate, true);
+});
+
+for (const mode of ['batch', 'interactive']) {
+  test(mode + ' 先无卡下载及校验，确认关机后在原实例申请 GPU，忽略迟到的准备回执', async t => {
+    const f = prepared(t, undefined, mode === 'batch' ? {} : { mode, command: undefined });
+    await f.download();
+    assert.equal(f.status().stage, 'prepare');
+    const step = { requestId: 'prompt', command: 'python eval.py' };
+    assert.throws(() => f.rpc('exec', step));
+    assert.throws(() => f.rpc('finish', { success: true }));
+    f.restart();
+    await f.verify();
+    assert.equal(f.prep('stopping').job.action, 'stop');
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.prep('stopped').job, null);
+    f.advance(1);
+    const { job } = f.sync();
+    assert.equal(job.action, 'acquire');
+    assert.equal(job.allowCreate, true);
+    assert.equal(job.target.uuid, existing.uuid);
+    assert.equal(job.id, f.id);
+    assert.equal(job.previousBoot, f.firstBoot);
+    assert.equal(job.runMs, input.runMinutes * MINUTE);
+    assert.equal(f.status().stage, 'gpu');
+    assert.equal(f.status().preparation.downloadExitCode, 0);
+    assert.equal(f.status().preparation.verifyExitCode, 0);
+    f.prep('ready');
+    f.prep('stopped');
+    await flush();
+    assert.equal(f.calls.length, 2);
+    const session = { boot: f.firstBoot + MINUTE, port: 23456 };
+    f.report('ready', session);
+    if (mode === 'interactive') f.rpc('exec', step);
+    await flush();
+    assert.equal(f.calls.length, 3);
+    assert.equal(f.calls[2].command, mode === 'batch' ? input.command : step.command);
+    assert.equal(f.calls[2].port, session.port);
+    if (mode === 'interactive') f.rpc('finish', { success: true });
+    assert.equal(f.sync().job.action, 'stop');
+    f.report('stopped', { boot: session.boot });
+    assert.equal(f.status().status, 'succeeded');
+    assert.equal(f.status().id, f.id);
+  });
+}
+
+for (const failedCommand of [prepare.command, prepare.verify]) {
+  test('准备命令失败后关机，不切换 GPU：' + failedCommand, async t => {
+    const f = prepared(t, async ({ command }) => ({ exitCode: command.includes(failedCommand) ? 1 : 0 }));
+    await f.download();
+    if (failedCommand === prepare.verify) await f.verify();
+    assert.equal(f.prep('ready').job.action, 'stop');
+    assert.equal(f.prep('stopped').job, null);
+    assert.equal(f.status().status, 'failed');
+    assert.equal(f.sync().job, null);
+    assert.equal(f.calls.length, failedCommand === prepare.command ? 1 : 2);
+  });
+}
+
+test('准备成功后在等待关机时取消，重启后仍不申请 GPU', async t => {
+  const f = prepared(t);
+  await f.download();
+  await f.verify();
+  f.rpc('cancel');
+  f.restart();
+  assert.equal(f.prep('ready').job.action, 'stop');
+  f.prep('stopped');
+  assert.equal(f.status().status, 'cancelled');
+  assert.equal(f.sync().job, null);
+  assert.equal(f.calls.length, 2);
+});
+
+test('下载之后无卡实例被重启，不得在新会话中继续校验', async t => {
+  const f = prepared(t);
+  await f.download();
+  f.advance(1);
+  f.prep('ready', { boot: f.firstBoot + MINUTE });
+  await flush();
+  assert.equal(f.status().status, 'review');
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.sync().job, null);
+  const activeId = f.status().preparation.id;
+  assert.equal(f.sync(undefined, { activeId }).review, activeId);
+  f.rpc('acknowledge', { checked: true });
+  assert.equal(f.sync(undefined, { activeId }).cleared, activeId);
+});
+
+test('校验成功但关机回执中的实例不匹配，不得抢 GPU', async t => {
+  const f = prepared(t);
+  await f.download();
+  await f.verify();
+  f.prep('stopped', { uuid: 'not-mine' });
+  assert.equal(f.status().status, 'review');
+  assert.equal(f.sync().job, null);
+});
+
+test('超过无卡运行时限的校验成功回执不能触发 GPU 阶段', async t => {
+  const f = prepared(t, async ({ command }) => {
+    if (command.includes(prepare.verify)) f.advance(prepare.runMinutes + 1);
+    return { exitCode: 0 };
+  });
+  await f.download();
+  await f.verify();
+  f.prep('stopped');
+  assert.equal(f.status().status, 'failed');
+  assert.equal(f.sync().job, null);
+});
+
+test('准备中断线不能重跑或校验，按准备时限而非 GPU 时限收尾', async t => {
+  const f = prepared(t, async () => { throw Error('模拟断线'); });
+  await f.download();
+  assert.equal(f.status().status, 'uncertain');
+  assert.equal(f.prep('ready').job.action, 'hold');
+  f.advance(prepare.runMinutes + 1);
+  assert.equal(f.prep('ready').job.action, 'stop');
+  f.prep('stopped');
+  assert.equal(f.sync().job, null);
+  assert.equal(f.status().status, 'failed');
+  assert.equal(f.calls.length, 1);
+});
+
+test('GPU 启动时间不得沿用无卡阶段的启动记录', async t => {
+  const f = prepared(t);
+  await f.download();
+  await f.verify();
+  f.prep('stopped');
+  f.sync();
+  f.report('ready');
+  await flush();
+  assert.equal(f.status().status, 'review');
+  assert.equal(f.calls.length, 2);
 });

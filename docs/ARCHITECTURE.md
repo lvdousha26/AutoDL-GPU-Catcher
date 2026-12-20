@@ -31,6 +31,8 @@
 
 在根目录运行 `npm ci --prefix mcp` 和 `npm test --prefix mcp`。有 Playwright 和 Edge 时，运行 `npm run test:browser --prefix mcp` 验证本地队列与浏览器的配对、两种执行方式和关机核对，平台和 SSH 使用模拟数据。
 
+可选的 `prepare` 仅用于已有普通实例。队列为无卡准备和 GPU 执行分配独立的会话 ID，共享对外任务 ID 和日志。插件必须声明 `prepareV1`，按阶段核对实例模式、UUID 与启动时间。队列在下载与校验之间再次确认同一次无卡启动。只有双零退出码和同一会话的关机回读才能触发 GPU 阶段，切换时清除旧 SSH 地址和时限，拒绝重放的准备回报。
+
 ## 发布
 
 同步脚本头、运行时 `VERSION`、`package.json` 和文档版本，运行 `npm run build:install` 生成安装页，再执行语法检查、业务测试和浏览器测试。
