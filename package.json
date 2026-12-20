@@ -1,8 +1,9 @@
 {
   "name": "autodl-gpu-catcher",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "AutoDL 抢卡脚本：GPU 监控、自动开机与按量创建",
+  "description": "AutoDL 普通容器的 GPU 监控、自动开机、按量创建与无卡保活",
+  "homepage": "https://github.com/lvdousha26/AutoDL-GPU-Catcher",
   "scripts": {
     "test": "node --test tests/*.test.cjs",
     "check": "node --check autodl-helper.user.js && node --check scripts/build-install-page.cjs",

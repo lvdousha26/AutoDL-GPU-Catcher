@@ -2,25 +2,34 @@
 
 [简体中文](README.md) | **English**
 
-![Version](https://img.shields.io/badge/version-1.0.0-2563eb)
+![Version](https://img.shields.io/badge/version-1.1.0-2563eb)
 
-A userscript that starts existing GPU instances or creates new ones when resources become available, then sends a desktop notification. Supports AutoDL standard container instances.
+A userscript for starting, creating and cloning AutoDL standard container instances when GPUs become available. Optional keepalive reduces the risk of losing stopped instances to AutoDL's retention limits.
 
 ## Installation
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/) in Chrome or Edge.
-2. Click [Install userscript](https://raw.githubusercontent.com/JuntaoTang/AutoDL-GPU-Catcher/main/autodl-helper.user.js) and confirm installation in Tampermonkey.
+2. Click [Install this fork](https://raw.githubusercontent.com/lvdousha26/AutoDL-GPU-Catcher/main/autodl-helper.user.js) and confirm the version in Tampermonkey.
 3. Sign in to the [AutoDL console](https://www.autodl.com/console/instance/list), refresh the page, and click **AutoDL 抢卡** in the bottom-right corner.
 
-If step 2 only shows source code, copy all of it, open the Tampermonkey dashboard, create a new script, replace the default code, and press **Ctrl+S**. To update an existing installation, edit its original entry.
+To keep existing tasks and settings, update the original Tampermonkey entry. Avoid running two copies. If step 2 only shows source code, copy it into the existing entry or a new script in the Tampermonkey dashboard and press **Ctrl+S**.
 
 If the button does not appear, enable **Allow user scripts** or **Developer mode** as prompted by Tampermonkey, then refresh the page.
 
-## Usage
+## Keepalive without a GPU
 
-- **Start an existing instance (抢开机):** Select your instances and start the task. Instances running without a GPU are shut down before attempting GPU startup.
-- **Create a new instance (抢新实例):** Choose regions, GPU models, GPU count, filters, and an image. Name and start the task. Each task creates one instance.
-- **Clone an instance (克隆):** Select the clone option under 抢开机 to copy the system and data disks. The source instance is shut down first.
+Keepalive is off by default. Disable any other local or cloud keepalive jobs for this account first. Open **AutoDL 抢卡 → 保活**, select the instances, set the number of days to wait after shutdown (1–13), click **启用保活** and confirm the charges.
+
+- AutoDL releases [ordinary instances](https://www.autodl.com/docs/instance_data/) after 15 consecutive days offline. The default threshold is 13 days. [Tidal instances (潮汐算力)](https://www.autodl.com/docs/wave/) have a 7-day limit. Choose a shorter threshold such as 5 days for those instances.
+- The script checks soon after activation and hourly when idle. It starts eligible instances one at a time in [GPU-free mode](https://www.autodl.com/docs/save_money/). After at least 60 seconds of confirmed uptime, it verifies the same GPU-free session before shutting it down.
+- **刷新列表** refreshes the list without making changes. **停止保活** prevents further starts and lets the current cycle finish safely. Keepalive and GPU startup or cloning tasks cannot target the same instance at the same time.
+- **GPU-free sessions incur charges.** Stay signed in with the same account, keep an AutoDL tab open and keep the computer awake. If interrupted or unsure of the outcome, immediately check instance status, charges and the release countdown in the console. Back up important data separately.
+
+## GPU tasks
+
+- **Start an existing instance (抢开机)** — Select your instances and start the task. Instances running without a GPU are shut down before attempting GPU startup.
+- **Create a new instance (抢新实例)** — Choose regions, GPU models, GPU count, filters, and an image. Name and start the task. Each task creates one instance.
+- **Clone an instance (克隆)** — Select the clone option under 抢开机 to copy the system and data disks. The source instance is shut down first.
 
 ## Notifications and runtime
 
@@ -30,4 +39,4 @@ Starting a task authorizes automatic instance operations and normal platform cha
 
 ## Acknowledgements
 
-Based on [Fo-OLLL/autodl-card-helper](https://github.com/Fo-OLLL/autodl-card-helper). Thanks to the original author for the implementation.
+This project is a fork of [JuntaoTang/AutoDL-GPU-Catcher](https://github.com/JuntaoTang/AutoDL-GPU-Catcher). Thanks to JuntaoTang for the upstream project and to Fo-OLLL for the original [autodl-card-helper](https://github.com/Fo-OLLL/autodl-card-helper).
