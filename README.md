@@ -2,14 +2,18 @@
 
 **简体中文** | [English](README.en.md)
 
-![Version](https://img.shields.io/badge/version-1.2.0-2563eb)
+![Version](https://img.shields.io/badge/version-1.3.0-2563eb)
 
 在 AutoDL 控制台抢开机、创建或克隆普通容器实例。还可以为长期关机的实例开启**无卡保活**，降低实例因连续关机而被释放的风险。
+
+## Codex MCP（可选）
+
+通过[本地 MCP 服务](docs/CODEX-MCP.md)排队抢新实例或为已有实例抢开机。可批量运行一段前台脚本，也可让 Codex 分步执行命令并主动结束。插件核对本轮启动记录后申请关机。默认关闭，需保持浏览器登录，断线或休眠可能延迟关机。
 
 ## 安装
 
 1. 在 Chrome / Edge 安装 [Tampermonkey](https://www.tampermonkey.net/)。
-2. 点击 [安装本分支脚本](https://raw.githubusercontent.com/lvdousha26/AutoDL-GPU-Catcher/main/autodl-helper.user.js)，在油猴页面核对版本并确认安装。
+2. 点击 [本地脚本](autodl-helper.user.js) 或打开 [INSTALL.html](INSTALL.html) 复制代码，在油猴页面核对版本并确认安装。
 3. 登录 [AutoDL 控制台](https://www.autodl.com/console/instance/list)，刷新页面，点击右下角 **AutoDL 抢卡**。
 
 已有旧版时，请更新油猴中的原条目以保留任务和设置，避免同时运行两份脚本。如果第二步只显示代码，复制全部代码，在油猴管理面板中打开原条目或添加新脚本，替换代码后按 **Ctrl+S**。

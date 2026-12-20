@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AutoDL 抢卡脚本
 // @namespace    autodl-card-helper
-// @version      1.2.0
+// @version      1.3.0
 // @homepageURL  https://github.com/lvdousha26/AutoDL-GPU-Catcher
 // @supportURL   https://github.com/lvdousha26/AutoDL-GPU-Catcher
 // @updateURL    none
@@ -15,12 +15,13 @@
 // @grant        GM_notification
 // @connect      sctapi.ftqq.com
 // @connect      *.push.ft07.com
+// @connect      127.0.0.1
 // ==/UserScript==
 
 (function () {
   'use strict';
 
-  const VERSION = '1.2.0';
+  const VERSION = '1.3.0';
   const NAME = 'AutoDL 抢卡脚本';
   const KEY = 'autodl-helper-v1';
   const GiB = 1024 ** 3;
@@ -276,6 +277,13 @@
   }
   const getKeeper = (s, account) => s.keepers?.find(k => k.account === account);
   const keeperBusy = (k, uuid) => !!uuid && (k?.cycle?.uuid === uuid || ((k?.enabled || k?.error) && k.uuids.includes(uuid)));
+  const mcpKey = KEY + '-mcp';
+  function mcpReserved(account, uuid, name) {
+    if (typeof GM_getValue !== 'function') return false;
+    const state = GM_getValue(mcpKey, null)?.state;
+    return !!state?.id && state.account === account && !['cancelled', 'stopped'].includes(state.phase) &&
+      ((uuid && state.uuid === uuid) || name === 'ADLH-MCP-' + state.id);
+  }
   const hasGpuTask = (s, account, uuid, name) => s.tasks.some(t => active(t) && t.account === account &&
     (t.instanceUuid === uuid || t.sourceUuid === uuid || (name && t.marker === name && !t.instanceUuid)));
 
@@ -283,7 +291,7 @@
     if (!account) throw new Error('请登录 AutoDL');
     if (!validDays(days)) throw new Error('连续关机天数须为 1 到 13 的整数');
     if (!Array.isArray(uuids) || !uuids.length || !uuids.every(ordinary)) throw new Error('请选择普通容器实例');
-    if (uuids.some(uuid => hasGpuTask(s, account, uuid))) throw new Error('所选实例正在抢卡或克隆，不能同时保活');
+    if (uuids.some(uuid => hasGpuTask(s, account, uuid) || mcpReserved(account, uuid))) throw new Error('所选实例正在抢卡或克隆，不能同时保活');
     const old = getKeeper(s, account);
     if (old?.error) throw new Error('请先核对异常实例并解除保护');
     if (old?.cycle || old?.enabled) throw new Error('请先停止当前保活并等待本轮结束');
@@ -359,6 +367,9 @@
         t = this.read().tasks.find(t => t.id === id);
         if (awaitingReconciliation(t)) { await this.reconcileCancelled(id, rows); return; }
         if (!t || !active(t)) return;
+        if (mcpReserved(t.account, t.sourceUuid || t.instanceUuid)) {
+          await this.message(id, 'Codex 正在使用此实例，暂停抢卡'); return;
+        }
         if (['new', 'clone'].includes(t.kind) && !t.instanceUuid) {
           const found = rows.filter(r => r.name === t.marker);
           if (found.length > 1) { await this.message(id, '发现多个同名创建结果，请在控制台核对；任务保留'); return; }
@@ -508,7 +519,7 @@
             await pause('实例状态已变化，本轮跳过', 60_000); return;
           }
           writing = await save((k, s) => {
-            if (hasGpuTask(s, account, uuid, selected.name)) {
+            if (hasGpuTask(s, account, uuid, selected.name) || mcpReserved(account, uuid, selected.name)) {
               k.message = '实例有冲突任务，请先取消抢卡或停止保活'; k.nextAt = this.now() + 60_000;
               return false;
             }
@@ -545,7 +556,7 @@
             throw new Error('计时异常或页面暂停过久，无法确认连续运行');
           if (keeperSession(row, cycle, now) !== cycle.sessionKey) throw new Error('实例已重新启动，取消关机');
           writing = await save((k, s) => {
-            if (hasGpuTask(s, account, uuid, row.name)) throw new Error('实例正在抢卡或克隆');
+            if (hasGpuTask(s, account, uuid, row.name) || mcpReserved(account, uuid, row.name)) throw new Error('实例正在抢卡或克隆');
             Object.assign(k.cycle, { phase: 'stopping', offAt: this.now() });
             k.nextAt = this.now() + 5_000; k.message = uuid + ' · 等待确认关机';
           }, true);
@@ -585,6 +596,147 @@
       for (const t of this.read().tasks.filter(monitored)) await this.step(t.id);
     }
   }
+  // MCP 仅借用原引擎的选机、报价和下单步骤。独立状态不进入普通任务轮询。
+  async function mcpCreate({ job, account, api, state, save, now, rows, marker, confirmOrder }) {
+    const s = fresh(), { id, name, target: { config } } = job;
+    const t = { id, name, marker, kind: 'new', account, config, status: 'active' };
+    s.tasks.push(t);
+    const limited = {
+      instances: async () => rows,
+      machines: (...args) => api.machines(...args),
+      quote: (...args) => api.quote(...args),
+      create: async (task, machine) => {
+        if (!await confirmOrder() || now() >= job.expiresAt) throw new ApiError('本轮未获下单许可');
+        state.requestedAt = task.intent.at;
+        state.machineId = task.intent.machineId;
+        save();
+        return api.create(task, machine);
+      }
+    };
+    await new Engine({ api: limited, read: () => s, update: fn => fn(s), now }).step(id);
+    // 只有明确拒绝才允许下次重试。超时或刷新后只可用唯一标记查找。
+    if (!t.intent && !t.instanceUuid) delete state.requestedAt;
+    if (ordinary(t.instanceUuid)) state.uuid = t.instanceUuid;
+    return state.requestedAt ? '只读核对新实例' : t.errors ? '下单前检查失败，稍后重试' : t.message;
+  }
+
+  async function advanceMcp({ job, state, account, api, save, read, confirmOrder, now = Date.now }) {
+    const { id, target, action, expiresAt, runMs } = job;
+    const marker = 'ADLH-MCP-' + id;
+    const review = message => report('review', message);
+    function report(phase, message) {
+      Object.assign(state, { phase, message });
+      save();
+      const { uuid, boot } = state;
+      return { id, phase, message, uuid, boot, ...(phase === 'ready' ? state.row : {}) };
+    }
+    if (!account || !id || (state.id && (state.id !== id || state.account !== account)))
+      return { id, phase: 'review', message: 'MCP 账号或任务不匹配，未操作实例' };
+    if (!state.id) {
+      Object.assign(state, { id, account, kind: target.kind, uuid: target.uuid, phase: 'waiting' });
+      if (!job.allowCreate) return review('本地任务记录缺失，禁止重发');
+      save();
+    }
+    if (['review', 'cancelled', 'stopped'].includes(state.phase)) return report(state.phase, state.message);
+    const existing = target.kind === 'existing';
+    if (!['existing', 'new'].includes(target.kind) || state.kind !== target.kind ||
+        (existing && (!ordinary(state.uuid) || state.uuid !== target.uuid)) ||
+        !['acquire', 'hold', 'stop'].includes(action) || !Number.isFinite(expiresAt) || !Number.isFinite(runMs) || runMs <= 0)
+      return review('MCP 参数或目标异常');
+    if (action === 'stop' || (!state.boot && now() >= expiresAt)) state.stop = true;
+    if (!state.requestedAt && state.stop) return report('cancelled', '申请前已停止');
+    if (!state.requestedAt && action === 'hold') return report('waiting', '尚未申请');
+    const pending = message => report(state.stop ? 'stopping' : 'waiting', message);
+    const conflict = row => {
+      const s = read();
+      return keeperBusy(getKeeper(s, account), row.uuid) || hasGpuTask(s, account, row.uuid, row.name);
+    };
+    let rows;
+    try { rows = await api.instances(account); }
+    catch {
+      if (state.boot && !state.stop) throw new Error('实例核对失败，稍后重试');
+      return pending('无法查询实例，稍后重试');
+    }
+    const matches = rows.filter(r => (state.uuid && r.uuid === state.uuid) || (!existing && r.name === marker));
+    if (matches.length > 1) return review('发现重复实例或同名标记');
+    const row = matches[0];
+    if (row && (!ordinary(row.uuid) || (state.uuid && row.uuid !== state.uuid) || conflict(row)))
+      return review('目标不符，或与普通任务、保活冲突');
+    if (!state.requestedAt) {
+      if (now() >= expiresAt) return report('cancelled', '抢卡等待已超时');
+      if (!existing) {
+        if (row) return review('未下单即发现同名标记，拒绝接管');
+        try { validateNew(target.config); } catch { return review('新实例配置无效'); }
+        if (!(target.config.maxGpuPriceYuan > 0)) return review('未设置单卡价格上限');
+        return pending(await mcpCreate({ job, account, api, state, save, now, rows, marker, confirmOrder }));
+      }
+      if (row?.status !== 'shutdown') return review('只允许启动原本已关机的普通实例');
+      if (!await confirmOrder() || now() >= expiresAt) return pending('等待确认当前申请');
+      state.stoppedAt = instanceTime(row.stopped_at);
+      state.requestedAt = now();
+      save();
+      try { await api.powerOn(state.uuid, account); }
+      catch (e) {
+        if (!(e instanceof ApiError && e.uncertain === false)) return review('未确认开机受理，请核对计费');
+        delete state.requestedAt;
+        return pending('开机未受理，等待 GPU');
+      }
+      state.accepted = true;
+      return pending('等待 GPU 开机');
+    }
+
+    if (existing && !state.accepted) return review('开机申请中断，不能确认本次启动');
+    if (!state.boot && now() - state.requestedAt > POWER_TIMEOUT) return review('启动超时，请核对计费');
+    if (state.offAt && now() - state.offAt > POWER_TIMEOUT && row?.status !== 'shutdown') return review('关机结果不明，禁止重发');
+    if (!row) return state.boot ? review('实例已消失') : pending('等待实例进入列表');
+    if (!existing && (row.name !== marker || (row.machine_id && row.machine_id !== state.machineId)))
+      return review('实例名称或主机不匹配');
+    state.uuid = row.uuid;
+    if (row.status === 'shutdown' && state.boot) {
+      const stoppedAt = keeperInfo(row, 1, now()).stoppedAt;
+      if (stoppedAt < (state.offAt || state.boot) - CLOCK_SKEW || stoppedAt > now() + CLOCK_SKEW || stoppedAt <= (state.stoppedAt || 0))
+        return review('关机时间未经确认');
+      return state.offAt ? report('stopped', '已确认关机') : review('实例已在外部关机');
+    }
+    if (row.status !== 'running') {
+      if (state.boot && !state.offAt) return review('运行状态已改变');
+      return pending('等待实例状态更新');
+    }
+    const boot = instanceTime(row.started_at) || instanceTime(row.status_at);
+    if (!isGpuRunning(row) || row.is_non_gpu || row.payload === 'non_gpu' ||
+        !boot || boot < (state.stoppedAt || 0) || boot < state.requestedAt - CLOCK_SKEW || boot > now() + CLOCK_SKEW ||
+        (state.boot && state.boot !== boot) || instanceTime(row.stopped_at) > (state.stoppedAt || 0))
+      return review('无法确认本轮 GPU 启动记录，拒绝操作');
+    if (!state.boot && now() >= expiresAt) state.stop = true;
+    state.boot = boot;
+    if (state.offAt) return pending('已请求关机，等待读回');
+    if (!state.stop && now() < boot + runMs) {
+      const endpoint = source => {
+        const socket = source.ssh_socket || source.socket;
+        const pair = typeof socket === 'string' && /^([\w.-]+):(\d+)$/.exec(socket);
+        const host = source.proxy_host || source.ssh_proxy_host || source.ssh_host || socket?.host || pair?.[1];
+        const port = Number(source.ssh_port || source.ssh_proxy_port || source.proxy_port || socket?.port || pair?.[2]);
+        if (typeof host === 'string' && /^[\w.-]{1,253}$/.test(host) && Number.isInteger(port) && port > 0 && port <= 65535)
+          return { host, port };
+      };
+      state.row = endpoint(row) || state.row;
+      if (!state.row && api.snapshot) {
+        try {
+          const snapshot = await api.snapshot(row.uuid, account);
+          if (snapshot && (!snapshot.instance_uuid || snapshot.instance_uuid === row.uuid)) state.row = endpoint(snapshot);
+        } catch { /* 不转发接口内容。队列拿不到 SSH 地址时请求安全关机。 */ }
+      }
+      return report('ready', '本轮 GPU 已就绪');
+    }
+    state.stop = true;
+    state.offAt = now();
+    pending('正在请求关机');
+    try { await api.powerOff(state.uuid, account); }
+    catch { return pending('关机请求结果不明，只读核对'); }
+    return pending('等待确认关机');
+  }
+
+
   function serverChanUrl(key) {
     if (/^SCT[A-Za-z0-9]+$/.test(key)) return `https://sctapi.ftqq.com/${key}.send`;
     const match = key.match(/^sctp(\d+)t[A-Za-z0-9]+$/);
@@ -608,7 +760,7 @@
   }
   // 无需构建即可在 Node 中测试业务逻辑；浏览器执行从此处开始。
   if (typeof module === 'object' && module.exports) {
-    module.exports = { VERSION, NAME, DEFAULT_SETTINGS, Api, ApiError, Engine, fresh, getKeeper, setKeeper, disableKeeper, keeperInfo,
+    module.exports = { VERSION, NAME, DEFAULT_SETTINGS, Api, ApiError, Engine, advanceMcp, fresh, getKeeper, setKeeper, disableKeeper, keeperInfo,
       compareVersion, matchesMachine, sortMachines, createPayload,
       cloneSourceConfig, cloneTargetConfig, clonePayload, cloneDataReady, applyCloneFilters,
       groupRegions, regionalGpuOptions, availableDrivers, instanceDisplay, flattenImages, isGpuRunning, serverChanUrl, validateNew, canRemoveTask, removeTask, priceRange, matchesPrice }; return;
@@ -694,6 +846,7 @@
       await navigator.locks.request(`${KEY}-runner`, { ifAvailable: true }, async lock => {
         runner = !!lock; renderTasks(); if (!lock) return;
         const login = session(), account = login.token && login.account, state = read();
+        if (account && GM_getValue(mcpKey, null)) await syncMcp(account);
         const runTasks = (state.nextCycleAt || 0) <= Date.now();
         const schedule = () => update(s => { s.nextCycleAt = Date.now() + s.settings.intervalSeconds * 1000; });
         if (runTasks) await schedule();
@@ -706,7 +859,7 @@
       const state = read(), k = getKeeper(state, session().account);
       const interval = Math.max(MIN_INTERVAL_SECONDS, Number(state.settings.intervalSeconds) || DEFAULT_SETTINGS.intervalSeconds);
       const gpuWait = state.nextCycleAt > Date.now() ? state.nextCycleAt - Date.now() : interval * 1000;
-      loopTimer = setTimeout(loop, k?.cycle || k?.enabled ? Math.min(gpuWait, 10_000) : gpuWait);
+      loopTimer = setTimeout(loop, k?.cycle || k?.enabled || GM_getValue(mcpKey, null) ? Math.min(gpuWait, 10_000) : gpuWait);
     }
   }
 
@@ -889,6 +1042,7 @@
       if (instancesAccount !== account) throw new Error('账号已变化，请重新选择实例');
       const targetFilters = existingMode.value === 'clone' ? readCloneFilters() : null;
       await update(s => { for (const r of rows) {
+        if (mcpReserved(account, r.uuid, r.name)) throw new Error('Codex 正在使用此实例');
         if (keeperBusy(getKeeper(s, account), r.uuid)) throw new Error('保活保护中，请先到保活页核对实例');
         if (s.tasks.some(t => t.account === account && active(t) && (t.sourceUuid || t.instanceUuid) === r.uuid)) continue;
         const id = uid(), cloning = existingMode.value === 'clone';
@@ -911,7 +1065,7 @@
     }
     for (const row of instanceRows.filter(r => ordinary(r.uuid))) {
       const { uuid } = row, { gpu, count } = instanceDisplay(row);
-      const conflict = hasGpuTask(s, account, uuid, row.name);
+      const conflict = hasGpuTask(s, account, uuid, row.name) || mcpReserved(account, uuid, row.name);
       const cb = input('checkbox', '', { checked: keeperSelection.has(uuid),
         disabled: !!(k?.enabled || k?.cycle || k?.error || conflict),
         onchange: () => cb.checked ? keeperSelection.add(uuid) : keeperSelection.delete(uuid) });
@@ -1175,16 +1329,20 @@
     const architectures = new Set(gpus.map(g => `${g.chip_corp}/${g.cpu_arch}`));
     if (architectures.size !== 1) throw new Error('同一任务的 GPU 需使用相同芯片厂商和 CPU 架构，以匹配镜像');
     const generation = ++imageQueryGeneration, type = imageType.value;
-    const body = { chip_corp: [gpus[0].chip_corp], cpu_arch: [gpus[0].cpu_arch] };
-    const data = await api.call(type === 'base' ? '/api/v1/image/all' : '/api/v1/image/private/get', body, session().account);
+    const loaded = await readImages(type, gpus[0].chip_corp, gpus[0].cpu_arch, session().account);
     if (generation !== imageQueryGeneration || type !== imageType.value) return;
-    if (!Array.isArray(data)) throw new Error('镜像列表结构发生变化');
-    images = type === 'base' ? flattenImages(data) : data.map(i => ({ type: 'private', uuid: i.image_uuid,
-      name: i.name || i.image_uuid, chip_corp: i.chip_corp, cpu_arch: i.cpu_arch, cuda: i.cuda_v }));
-    images = images.map(i => ({ ...i, chip_corp: i.chip_corp || gpus[0].chip_corp, cpu_arch: i.cpu_arch || gpus[0].cpu_arch }));
+    images = loaded;
     imageSelect.replaceChildren(el('option', { value: '' }, images.length ? '请选择镜像' : '没有可用镜像'),
       ...images.map(i => el('option', { value: i.uuid }, i.name)));
     refreshNewForm();
+  }
+  async function readImages(type, chip, arch, account) {
+    const body = { chip_corp: [chip], cpu_arch: [arch] };
+    const data = await api.call(type === 'base' ? '/api/v1/image/all' : '/api/v1/image/private/get', body, account);
+    if (!Array.isArray(data)) throw new Error('镜像列表结构发生变化');
+    const list = type === 'base' ? flattenImages(data) : data.map(i => ({ type: 'private', uuid: i.image_uuid,
+      name: i.name || i.image_uuid, chip_corp: i.chip_corp, cpu_arch: i.cpu_arch, cuda: i.cuda_v }));
+    return list.map(i => ({ ...i, chip_corp: i.chip_corp || chip, cpu_arch: i.cpu_arch || arch }));
   }
   const minimumDriverField = label('最低驱动版本', driverValue);
   const filtersFields = el('fieldset', {}, el('div', { class: 'grid' }, label('每个实例 GPU 数量', gpuCount), label('实例最低内存（GB，0 不限制）', minMemory)),
@@ -1305,6 +1463,129 @@
     el('div', { class: 'grid' }, label('克隆主机可扩容容量至少（GB）', cloneMinExpand), label('克隆实际额外扩容（GB）', cloneExpand)),
     el('p', { class: 'muted' }, '始终复制系统盘和数据盘。若所选扩容小于完整复制所需容量，会自动提高目标盘容量。')));
   updateCloneDriverMode();
+
+  // 配对后仅在现有跨标签页锁内同步，不向本机发送登录令牌、密码或完整实例详情。
+  async function mcpRequest(binding, payload) {
+    const enc = new TextEncoder(), nonce = uid();
+    const key = await crypto.subtle.importKey('raw', enc.encode(binding.key),
+      { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+    const data = JSON.stringify({ client: binding.client, account: binding.account, sentAt: Date.now(), ...payload });
+    const bytes = (type, text) => enc.encode(type + '\n' + nonce + '\n' + text);
+    const signature = await crypto.subtle.sign('HMAC', key, bytes('request', data));
+    const hex = Array.from(new Uint8Array(signature), x => x.toString(16).padStart(2, '0')).join('');
+    const result = await new Promise((resolve, reject) => {
+      const fail = () => reject(new Error('本地 MCP 未响应，请检查后台服务和油猴连接权限'));
+      GM_xmlhttpRequest({ method: 'POST', url: 'http://127.0.0.1:17836/sync', anonymous: true,
+        timeout: 5000, redirect: 'error', headers: { 'Content-Type': 'application/json',
+          'X-AutoDL-Nonce': nonce, 'X-AutoDL-Signature': hex }, data,
+        onload: resolve, ontimeout: fail, onerror: fail, onabort: fail });
+    });
+    const tag = result.responseHeaders?.match(/^x-autodl-signature:[ \t]*([0-9a-f]{64})[ \t]*\r?$/im)?.[1];
+    if (result.status !== 200 || !tag || !await crypto.subtle.verify('HMAC', key,
+      Uint8Array.from(tag.match(/../g), x => parseInt(x, 16)), bytes('response', result.responseText)))
+      throw new Error('MCP 未通过验证，请核对配对码和当前账号');
+    return JSON.parse(result.responseText);
+  }
+
+  async function readMcpCatalog(account) {
+    const [rows, regions, gpus, base, personal] = await Promise.all([
+      api.instances(account), api.regions(account), api.call('/api/v1/machine/gpu_type', undefined, account),
+      readImages('base', 'nvidia', 'x86', account), readImages('private', 'nvidia', 'x86', account)
+    ]);
+    return {
+      instances: rows.filter(r => ordinary(r.uuid)).map(r => ({ uuid: r.uuid, name: r.name, ...instanceDisplay(r) })),
+      regions: groupRegions(regions).map(r => ({ ...r, id: String(r.id) })),
+      gpus: gpus.filter(g => g.chip_corp === 'nvidia' && g.cpu_arch === 'x86').map(g => g.gpu_name),
+      images: [...base, ...personal]
+    };
+  }
+  const mcpDone = s => !s?.id || ['cancelled', 'stopped', 'review'].includes(s.phase);
+  async function syncMcp(account, pairing) {
+    const link = pairing || GM_getValue(mcpKey, null);
+    if (!link || link.account !== account || !session().token) {
+      mcpInfo.textContent = '当前账号未连接 MCP'; return;
+    }
+    const save = () => GM_setValue(mcpKey, link);
+    let reply;
+    try {
+      // 就绪报告只在本轮核对实例后发出，休眠恢复时不重放。
+      reply = await mcpRequest(link, { activeId: link.state?.id, report: link.report });
+      if (session().account !== account) return;
+      if (pairing) save();
+      mcpInfo.textContent = '已连接本地 MCP，等待任务';
+      if (reply.cleared && reply.cleared === link.state?.id) {
+        delete link.state; delete link.job; delete link.report; save();
+      }
+      if (reply.review && reply.review === link.state?.id) {
+        link.state.phase = 'review';
+        link.state.message = '请到控制台核实实例与费用';
+        save();
+      }
+      if (!reply.job && reply.catalog && mcpDone(link.state) && !reply.review) {
+        const catalog = await readMcpCatalog(account);
+        if (account !== session().account) return;
+        reply = await mcpRequest(link, { catalog });
+      }
+    } catch (e) {
+      mcpInfo.textContent = e.message;
+      // 后台意外退出时，已受理的任务仍由浏览器按原时限核对并关机。禁止离线发起新订单。
+      if (pairing || !link.state?.requestedAt || mcpDone(link.state)) return;
+      reply = { job: { ...link.job, action: link.state.stop ? 'stop' : 'hold', allowCreate: false } };
+    }
+    const job = reply.job;
+    if (!job) {
+      if (link.state?.phase === 'review') mcpInfo.textContent = '需核对 · ' + link.state.message;
+      else if (mcpDone(link.state)) { delete link.job; delete link.state; delete link.report; save(); }
+      return;
+    }
+    if (link.state?.id !== job.id && !mcpDone(link.state)) {
+      mcpInfo.textContent = '本轮任务尚未收尾，请核对实例'; return;
+    }
+    if (link.state?.id !== job.id) link.state = {};
+    link.job = job;
+    delete link.report;
+    try {
+      const confirmOrder = async () => {
+        const current = await mcpRequest(link, { activeId: job.id });
+        return session().account === account && current.job?.id === job.id && current.job.action === 'acquire';
+      };
+      const advance = job => advanceMcp({ job, state: link.state, account, api, save, read, confirmOrder });
+      const report = await advance(job);
+      if (report.phase === 'ready') {
+        const next = await mcpRequest(link, { activeId: job.id, report });
+        if (next.job?.id === job.id && next.job.action === 'stop') link.report = await advance(next.job);
+      } else link.report = report;
+      save();
+      mcpInfo.textContent = job.name + ' · ' + link.state.message;
+    } catch {
+      save();
+      mcpInfo.textContent = 'MCP 实例核对失败，稍后重试';
+    }
+  }
+
+  const mcpInfo = el('div', { class: 'status', role: 'status' }, '未连接 MCP');
+  const controlMcp = action => safeAction(() => navigator.locks.request(KEY + '-runner', async () => {
+    const { account, token } = session(), old = GM_getValue(mcpKey, null);
+    if (action === 'sync') return syncMcp(account);
+    if (!mcpDone(old?.state)) throw new Error('请先通过 Codex 结束当前任务并核实关机');
+    if (action === 'disconnect') {
+      GM_setValue(mcpKey, null);
+      mcpInfo.textContent = '已断开，未取消本地队列'; return;
+    }
+    if (!account || !token) throw new Error('请先登录 AutoDL');
+    const key = window.prompt('请输入本机 node mcp/client.cjs pair 生成的 MCP 配对码')?.trim();
+    if (!key) return;
+    if (!/^[a-f0-9]{64}$/.test(key)) throw new Error('配对码应为 64 位小写十六进制字符');
+    if (!window.confirm('允许本机 Codex 为当前账号提交付费抢卡任务、通过 SSH 运行命令并关闭本轮实例？请仅使用自己生成的配对码。')) return;
+    const clientKey = mcpKey + '-client';
+    const client = GM_getValue(clientKey, '') || uid();
+    GM_setValue(clientKey, client);
+    await syncMcp(account, { account, client, key });
+  }));
+  views.settings.append(section(null, 'Codex MCP', '默认关闭。连接后本机可提交付费任务。请保持此页打开，任务结束后核对关机。',
+    el('div', { class: 'row' },
+      button('连接 MCP', controlMcp('connect')), button('立即同步', controlMcp('sync')),
+      button('断开连接', controlMcp('disconnect'))), mcpInfo));
 
   const settings = read().settings;
   const interval = input('number', settings.intervalSeconds, { min: MIN_INTERVAL_SECONDS, step: 1 });

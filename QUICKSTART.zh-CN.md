@@ -1,13 +1,15 @@
 # 安装、保活、双卡配置与 LIBERO 环境指南
 
-本指南适用于 [AutoDL-GPU-Catcher](https://github.com/lvdousha26/AutoDL-GPU-Catcher) v1.2.0。已有旧版时，在油猴中更新原脚本即可保留任务与设置。
+本指南适用于 [AutoDL-GPU-Catcher](https://github.com/lvdousha26/AutoDL-GPU-Catcher) v1.3.0。已有旧版时，在油猴中更新原脚本即可保留任务与设置。
+
+若要让 Codex 自动排队、执行和关机，参见[本地 MCP 配置指南](docs/CODEX-MCP.md)。使用本地脚本，主分支的 1.2.0 不含此功能。
 
 ## 安装
 
 1. 在 Edge 或 Chrome 安装 [Tampermonkey](https://www.tampermonkey.net/)。
-2. 点击[安装脚本](https://raw.githubusercontent.com/lvdousha26/AutoDL-GPU-Catcher/main/autodl-helper.user.js)，确认安装或更新。已有旧版时请更新原条目，避免同时启用两份。
+2. 点击[本地脚本](autodl-helper.user.js)，确认安装或更新。已有旧版时请更新原条目，避免同时启用两份。
 3. 如果链接只显示源码，复制全部内容。也可以在本地打开同目录的 `INSTALL.html`，点击“复制完整脚本”。进入油猴管理面板，编辑原条目或添加新脚本，按 Ctrl+A 替换全部源码，再按 Ctrl+S 保存。
-4. 打开或刷新 [AutoDL 实例列表](https://www.autodl.com/console/instance/list)，点击右下角“AutoDL 抢卡”，核对标题为 `AutoDL 抢卡脚本 v1.2.0`。如果未出现入口，按[油猴权限说明](https://www.tampermonkey.net/faq.php?locale=zh&q=Q209)启用用户脚本并刷新。
+4. 打开或刷新 [AutoDL 实例列表](https://www.autodl.com/console/instance/list)，点击右下角“AutoDL 抢卡”，核对标题为 `AutoDL 抢卡脚本 v1.3.0`。如果未出现入口，按[油猴权限说明](https://www.tampermonkey.net/faq.php?locale=zh&q=Q209)启用用户脚本并刷新。
 
 当前使用手动更新，避免远程其他版本覆盖本地源码。无需提供开发者 Token，也无需把登录 Token 发给任何人。
 

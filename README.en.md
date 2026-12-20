@@ -2,14 +2,18 @@
 
 [简体中文](README.md) | **English**
 
-![Version](https://img.shields.io/badge/version-1.2.0-2563eb)
+![Version](https://img.shields.io/badge/version-1.3.0-2563eb)
 
 A userscript for starting, creating and cloning AutoDL standard container instances when GPUs become available. Optional keepalive reduces the risk of losing stopped instances to AutoDL's retention limits.
+
+## Optional Codex MCP
+
+The [local MCP service](docs/CODEX-MCP.md) can queue a GPU startup or a new instance, run a foreground script or a series of commands over SSH, and shut down the same session. Pairing is off by default. Keep the AutoDL tab open and check the console after interruptions.
 
 ## Installation
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/) in Chrome or Edge.
-2. Click [Install this fork](https://raw.githubusercontent.com/lvdousha26/AutoDL-GPU-Catcher/main/autodl-helper.user.js) and confirm the version in Tampermonkey.
+2. Copy the [local userscript](autodl-helper.user.js) from [INSTALL.html](INSTALL.html) and update the original entry in Tampermonkey.
 3. Sign in to the [AutoDL console](https://www.autodl.com/console/instance/list), refresh the page, and click **AutoDL 抢卡** in the bottom-right corner.
 
 To keep existing tasks and settings, update the original Tampermonkey entry. Avoid running two copies. If step 2 only shows source code, copy it into the existing entry or a new script in the Tampermonkey dashboard and press **Ctrl+S**.
