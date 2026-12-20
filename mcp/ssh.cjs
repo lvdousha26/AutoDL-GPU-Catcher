@@ -1,7 +1,20 @@
 'use strict';
 
 const childProcess = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { StringDecoder } = require('node:string_decoder');
+
+function identityArgs() {
+  const dir = path.join(os.homedir(), '.ssh');
+  const preferred = path.join(dir, 'id_rsa_autodl');
+  if (!fs.existsSync(preferred)) return [];
+  // 指定 -i 后 OpenSSH 不再自动枚举默认文件，保留本机已有的默认身份和 ssh-agent。
+  const defaults = ['id_rsa', 'id_ecdsa', 'id_ecdsa_sk', 'id_ed25519', 'id_ed25519_sk', 'id_xmss', 'id_dsa'];
+  return [preferred, ...defaults.map(name => path.join(dir, name)).filter(file => fs.existsSync(file))]
+    .flatMap(file => ['-i', file]);
+}
 
 function isEndpoint(host, port) {
   return typeof host === 'string' && host.length <= 253 &&
@@ -47,7 +60,7 @@ async function run({ id, host, port, command, timeoutMs, signal, onOutput = () =
   if (typeof command !== 'string' || !command.trim() || command.includes('\0')) throw new Error('无效的作业命令');
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) throw new Error('无效的执行超时');
   const input = Buffer.from(command.replaceAll('\r\n', '\n'));
-  const args = ['-F', 'none', '-T', '-o', 'BatchMode=yes', '-o', 'PreferredAuthentications=publickey',
+  const args = ['-F', 'none', ...identityArgs(), '-T', '-o', 'BatchMode=yes', '-o', 'PreferredAuthentications=publickey',
     '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=6', '-o', 'ConnectionAttempts=3',
     '-o', 'ServerAliveInterval=8', '-o', 'ServerAliveCountMax=3', '-p', String(port), 'root@' + host];
   const timeout = AbortSignal.timeout(timeoutMs);

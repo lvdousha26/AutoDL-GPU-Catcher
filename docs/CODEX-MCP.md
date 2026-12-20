@@ -4,7 +4,7 @@
 
 ## 安装与配对
 
-1. 准备 Node.js 22 或更高版本、npm、Codex CLI 和 OpenSSH。在 AutoDL 控制台为容器配置 [SSH 公钥](https://www.autodl.com/docs/ssh/)。执行器用本机默认密钥或 `ssh-agent` 登录，不读取个人 SSH 配置。提前把代码、环境和数据放到已有实例、镜像或可访问的存储中。
+1. 准备 Node.js 22 或更高版本、npm、Codex CLI 和 OpenSSH。在 AutoDL 控制台为容器配置 [SSH 公钥](https://www.autodl.com/docs/ssh/)。执行器优先加载本机 `~/.ssh/id_rsa_autodl`，同时支持默认密钥和 `ssh-agent` 登录，不读取个人 SSH 配置。提前把代码、环境和数据放到已有实例、镜像或可访问的存储中。
 2. 在**仓库根目录**打开 PowerShell，运行[安装脚本](../mcp/setup.ps1)。它会安装缺失的依赖，将服务注册到本机 Codex，启动本地队列并显示配对码。请在自己的终端运行，勿把配对码发到聊天中。
 
    ```powershell

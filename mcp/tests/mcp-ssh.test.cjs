@@ -5,6 +5,9 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 const cp = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { run, isEndpoint } = require('../ssh.cjs');
 
 const job = { id: 'b439a93c-2cd0-40c8-870f-d783c351150a', host: 'connect.nmb1.seetacloud.com',
@@ -47,6 +50,23 @@ test('SSH 只接受平台域名、合法端口和 UUID，拒绝异常输入时�
   await assert.rejects(run({ ...job, command: '\0' }), /命令/);
   await assert.rejects(run({ ...job, timeoutMs: -1 }), /超时/);
   assert.equal(calls.length, 0);
+});
+
+test('有 AutoDL 专用文件时优先选用，仍保留默认文件和代理，否则沿用系统默认', async t => {
+  const calls = mockSsh(t, [{ code: 0, err: receipt(0) }, { code: 0, err: receipt(0) }]);
+  const home = path.resolve('模拟用户 空格');
+  const key = name => path.join(home, '.ssh', name);
+  const files = new Set([key('id_rsa'), key('id_ed25519')]);
+  t.mock.method(os, 'homedir', () => home);
+  t.mock.method(fs, 'existsSync', file => files.has(file));
+  await run(job);
+  assert.ok(!calls[0].args.includes('-i'));
+  files.add(key('id_rsa_autodl'));
+  await run(job);
+  const { args } = calls[1];
+  assert.deepEqual(args.filter((_, i) => args[i - 1] === '-i'),
+    [key('id_rsa_autodl'), key('id_rsa'), key('id_ed25519')]);
+  assert.ok(!args.includes('IdentitiesOnly=yes'));
 });
 
 test('SSH 脚本通过 stdin 传输，远端退出码独立于 SSH 状态', async t => {
