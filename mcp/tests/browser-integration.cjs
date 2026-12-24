@@ -10,7 +10,7 @@ const { call } = require('../client.cjs');
 const { start, readKey } = require('../daemon.cjs');
 const { createQueue } = require('../queue.cjs');
 
-test('浏览器配对后无卡下载并校验，再抢原实例 GPU 执行批处理，交互任务抢新实例', { timeout: 60000 }, async t => {
+test('浏览器配对后无卡准备、抢原实例、抢新实例和克隆抢卡', { timeout: 60000 }, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodl-mcp-browser-'));
   const steps = [], errors = [];
   let server, browser, queue;
@@ -39,7 +39,7 @@ test('浏览器配对后无卡下载并校验，再抢原实例 GPU 执行批处
   browser = await chromium.launch({ headless: true, channel: process.env.PLAYWRIGHT_CHANNEL || 'msedge' });
   const context = await browser.newContext({ serviceWorkers: 'block' });
   const ssh = { proxy_host: 'connect.test.seetacloud.com', ssh_port: 12345, ssh_password: 'not-for-mcp' };
-  const rows = [{ ...ssh, uuid: 'test-existing', name: '原实例', status: 'shutdown',
+  const rows = [{ ...ssh, uuid: 'test-existing', name: '原实例', status: 'shutdown', machine_id: 'machine0', region_sign: 'bj1',
     stopped_at: new Date(Date.now() - 3600000).toISOString(), req_gpu_amount: 1 }];
   let lastChange = 0, pendingShutdown;
   function timestamp() {
@@ -48,6 +48,10 @@ test('浏览器配对后无卡下载并校验，再抢原实例 GPU 执行批处
   }
   const arch = { chip_corp: 'nvidia', cpu_arch: 'x86' };
   const sku = 'RTX 4090';
+  const disk = 50 * 1024 ** 3;
+  const machines = [{ ...arch, machine_id: 'machine1', max_instance_disk_size: disk,
+    gpu_name: sku, gpu_idle_num: 1, region_sign: 'bj1', on_line: 1, highest_cuda_version: '12.8' }];
+  let preview, cloneOrder;
   const pagePath = 'https://www.autodl.com/console/instance/list';
   await context.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url());
@@ -62,18 +66,32 @@ test('浏览器配对后无卡下载并校验，再抢原实例 GPU 执行批处
         }
         data = { list: rows, result_total: rows.length }; break;
       case '/api/v1/region/list': data = [{ data_center: 'bj', region_name: '北京', region_sign: 'bj1', visible: 'all', used_for: 'all' }]; break;
+      case '/api/v1/instance/snapshot':
+        data = { instance_uuid: url.searchParams.get('instance_uuid'), expand_data_disk_size: 0,
+          machine_info_snapshot: { gpu_name: sku, max_instance_disk_size: disk },
+          image: { ...arch, image_type: 'public', image_name: 'base-1', cuda_version: '12.4' } };
+        break;
       case '/api/v1/machine/gpu_type': data = [{ ...arch, gpu_name: sku }]; break;
       case '/api/v1/image/all': data = [{ label_name: '测试', children: [{ label_name: { ...arch, uuid: 'base-1', v: '12.4' } }] }]; break;
       case '/api/v1/image/private/get': data = []; break;
-      case '/api/v1/user/machine/list': data = { result_total: 1, list: [{ ...arch, machine_id: 'machine1',
-        gpu_name: sku, gpu_idle_num: 1, region_sign: 'bj1', on_line: 1, highest_cuda_version: '12.8' }] }; break;
-      case '/api/v1/order/price/preview': data = { origin_price: 2200, discount_list: [
-        { product_type: 'instance', origin_price: 2200, total_reduction: 220 }] }; break;
+      case '/api/v1/user/machine/list': data = { result_total: machines.length, list: machines }; break;
+      case '/api/v1/order/price/preview':
+        preview = body;
+        data = { origin_price: 2200, discount_list: [
+          { product_type: 'instance', origin_price: 2200, total_reduction: 220 }] }; break;
       case '/api/v1/order/instance/create/payg':
         data = 'test-new';
         steps.push(['create', data]);
         rows.push({ ...ssh, ssh_port: 12346, uuid: data, name: body.instance_info.instance_name,
           machine_id: 'machine1', started_at: timestamp(), status: 'running', start_mode: 'gpu' }); break;
+      case '/api/v1/order/instance/clone/payg':
+        data = 'test-clone';
+        cloneOrder = body;
+        steps.push(['clone', body.instance_uuid, data]);
+        rows.push({ ...ssh, ssh_port: 12348, uuid: data, name: body.instance_info.instance_name,
+          machine_id: body.instance_info.machine_id, region_sign: 'bj1', req_gpu_amount: body.instance_info.req_gpu_amount,
+          started_at: timestamp(), status: 'running', start_mode: 'gpu',
+          additional_info: { copy_data_disk_after_clone_status: 'Pending' } }); break;
       case '/api/v1/instance/power_on':
       case '/api/v1/instance/power_off': {
         const row = rows.find(r => r.uuid === body.instance_uuid);
@@ -176,5 +194,31 @@ test('浏览器配对后无卡下载并校验，再抢原实例 GPU 执行批处
   assert.equal(rows[1].status, 'shutdown');
   assert.deepEqual(steps, [['create', 'test-new'], ['ssh', 'interactive', 'test-new', 'running', 'gpu', 12346],
     ['off', 'test-new', 'gpu'], ['read', 'test-new', 'shutdown']]);
+  await t.test('已关机源克隆至异机，数据盘复制成功后才执行 SSH，结束仅关闭副本', async () => {
+    steps.length = 0;
+    preview = undefined;
+    const source = structuredClone(rows[0]);
+    machines.unshift({ ...machines[0], machine_id: source.machine_id });
+    assert.equal((await rpc('status')).supportsClone, true);
+    const clone = await rpc('submit', { ...shared, requestId: 'third', mode: 'batch', name: '离线克隆',
+      target: { kind: 'clone', sourceUuid: source.uuid, config: { gpus: [sku], gpuCount: 1, maxGpuPriceYuan: 2 } },
+      command: 'test-script-clone' });
+    const copying = await syncUntil(() => rpc('status', { id: clone.id }), r => r.uuid === 'test-clone' && r.boot);
+    assert.equal(copying.status, 'copying');
+    assert.equal(copying.stage, 'gpu');
+    assert.deepEqual(steps, [['clone', source.uuid, 'test-clone']]);
+    assert.equal(cloneOrder.instance_info.instance_name, 'ADLH-MCP-' + clone.id);
+    assert.equal(cloneOrder.instance_info.machine_id, 'machine1');
+    assert.equal(cloneOrder.instance_info.copy_data_disk_after_clone, true);
+    assert.equal(cloneOrder.instance_info.expand_data_disk, 0);
+    assert.ok(preview);
+    assert.deepEqual(cloneOrder.price_info, preview);
+    const replica = rows.find(r => r.uuid === copying.uuid);
+    replica.additional_info.copy_data_disk_after_clone_status = 'Succeed';
+    assert.equal((await waitFor(clone.id, 'succeeded')).exitCode, 0);
+    assert.deepEqual(steps, [['clone', source.uuid, 'test-clone'], ['ssh', 'clone', 'test-clone', 'running', 'gpu', 12348],
+      ['off', 'test-clone', 'gpu'], ['read', 'test-clone', 'shutdown']]);
+    assert.deepEqual(rows[0], source);
+  });
   assert.deepEqual(errors, []);
 });

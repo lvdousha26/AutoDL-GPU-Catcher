@@ -8,9 +8,86 @@ const assert = require('node:assert/strict');
 const script = fs.readFileSync(path.join(__dirname, '../autodl-helper.user.js'), 'utf8');
 const { VERSION, NAME, fresh } = require('../autodl-helper.user.js');
 
+async function checkInstaller(browser) {
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  await page.route('**/*', route => route.abort());
+  await page.setContent(fs.readFileSync(path.join(__dirname, '../INSTALL.html'), 'utf8'));
+  assert.equal(await page.locator('a[href="./autodl-helper.user.js"]').count(), 1);
+  await page.locator('summary').click();
+  for (const mode of ['denied', 'missing']) {
+    await page.evaluate(mode => {
+      const clipboard = mode === 'denied' ? { writeText: async () => { throw Error('denied'); } } : undefined;
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: clipboard });
+      document.execCommand = command => command === 'copy' && mode === 'denied';
+    }, mode);
+    await page.locator('#copy').click();
+    assert.match(await page.locator('#status').innerText(), mode === 'denied' ? /已复制/ : /已选中/);
+    assert.equal(await page.locator('#source').evaluate(s => s.value.slice(s.selectionStart, s.selectionEnd)), script.replaceAll('\r\n', '\n'));
+  }
+  await page.close();
+}
+
+async function checkFloatingPosition(page, host) {
+  const launcher = host.locator('button.launcher'), panel = host.locator('.panel');
+  const collapse = panel.getByRole('button', { name: '收起', exact: true });
+  const viewport = page.viewportSize();
+  async function drag(handle, left, top, target = handle, cancel = false) {
+    const box = await handle.boundingBox(), start = await target.boundingBox();
+    const x = box.x + box.width / 2, y = box.y + box.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + left - start.x, y + top - start.y, { steps: 8 });
+    if (cancel) await page.keyboard.press('Escape');
+    await page.mouse.up();
+    await checkPosition(target, cancel ? start : { x: left, y: top });
+  }
+  async function checkPosition(target, expected) {
+    const box = await target.boundingBox();
+    assert.ok(box && Math.abs(box.x - expected.x) < 2 && Math.abs(box.y - expected.y) < 2,
+      `位置不符，期望 ${JSON.stringify(expected)}，实际 ${JSON.stringify(box)}`);
+  }
+  const originalLauncher = await launcher.boundingBox();
+  await launcher.click();
+  const originalPanel = await panel.boundingBox();
+  await collapse.click();
+  await drag(launcher, 840, 175);
+  await drag(launcher, 240, 210, launcher, true);
+  assert.equal(await panel.isVisible(), false, '拖动悬浮按钮不能误展开面板');
+  await launcher.click();
+  await drag(panel.locator('header.head strong'), 180, 320, panel);
+  await drag(panel.locator('header.head strong'), 320, 120, panel, true);
+  await collapse.click();
+  assert.equal(await panel.isVisible(), false);
+  await checkPosition(launcher, { x: 840, y: 175 });
+
+  await page.reload();
+  await page.addScriptTag({ content: script });
+  await checkPosition(launcher, { x: 840, y: 175 });
+  await launcher.click();
+  await checkPosition(panel, { x: 180, y: 320 });
+  await page.setViewportSize({ width: 400, height: 360 });
+  await page.clock.runFor(100);
+  for (const target of [panel, launcher]) {
+    const box = await target.boundingBox();
+    const { width, height } = page.viewportSize();
+    assert.ok(box && box.x >= 0 && box.y >= 0 && box.x + box.width <= width + 1 && box.y + box.height <= height + 1,
+      `缩小窗口后超出视口 ${JSON.stringify(box)}`);
+    if (target === panel) await collapse.click();
+  }
+  await launcher.click();
+  await panel.getByRole('button', { name: '重置位置', exact: true }).click();
+  assert.ok((await panel.boundingBox()).y >= 0, '小窗口重置后标题栏须留在视口内');
+  await page.setViewportSize(viewport);
+  await page.clock.runFor(100);
+  await checkPosition(panel, originalPanel);
+  await collapse.click();
+  await checkPosition(launcher, originalLauncher);
+}
+
 (async () => {
   const browser = await chromium.launch({ headless: true, channel: process.env.PLAYWRIGHT_CHANNEL || 'msedge' });
   try {
+    await checkInstaller(browser);
     const context = await browser.newContext({ viewport: { width: 1280, height: 1000 } });
     const errors = [], calls = [], notifications = [];
     let rows = [{ uuid: 'existing-1', name: '我的无卡实例', snapshot_gpu_alias_name: 'RTX 4090D', machine_id: 'original', region_sign: 'west1', expand_data_disk_size: 0, status: 'running', start_mode: 'non_gpu', req_gpu_amount: 1 },
@@ -32,7 +109,7 @@ const { VERSION, NAME, fresh } = require('../autodl-helper.user.js');
     await context.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url()), body = request.postDataJSON();
       if (!url.pathname.startsWith('/api/')) {
-        await route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<html><head><meta charset="utf-8"><title>模拟 AutoDL</title></head><body><h1>模拟 AutoDL 控制台</h1></body></html>' }); return;
+        await route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<!doctype html><html><head><meta charset="utf-8"><title>模拟 AutoDL</title></head><body><h1>模拟 AutoDL 控制台</h1></body></html>' }); return;
       }
       calls.push([url.pathname, body]);
       let data;
@@ -96,6 +173,7 @@ const { VERSION, NAME, fresh } = require('../autodl-helper.user.js');
     await page.evaluate(s => localStorage.setItem('mock-gm-autodl-helper-v1', JSON.stringify(s)), state);
     await page.addScriptTag({ content: script });
     const host = page.locator('#autodl-helper-host');
+    await checkFloatingPosition(page, host);
     await host.locator('button.launcher').click();
     await host.getByText(`${NAME} v${VERSION}`, { exact: true }).waitFor();
     await host.getByRole('button', { name: '抢开机', exact: true }).click();
@@ -342,7 +420,7 @@ const { VERSION, NAME, fresh } = require('../autodl-helper.user.js');
     await page.waitForFunction(() => !JSON.parse(localStorage.getItem('mock-gm-autodl-helper-v1')).keepers?.some(k => k.enabled));
     assert.equal(createCount, 3); assert.equal(cloneCount, 1);
     assert.deepEqual(errors, []);
-    console.log('PASS: 地区拖动排序与取消、关联 GPU 筛选和重置、油猴面板、无卡转 GPU、双任务、刷新恢复、多标签页共享、通知及无卡保活');
+    console.log('PASS: 悬浮按钮和面板拖动、位置恢复与重置、视口缩放、地区拖动排序与取消、关联 GPU 筛选和重置、无卡转 GPU、双任务、刷新恢复、多标签页共享、通知及无卡保活');
     await context.close();
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

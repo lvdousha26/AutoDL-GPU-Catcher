@@ -3,14 +3,19 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
 const z = require('zod/v4');
-const { validate } = require('./server.cjs');
+const { validate, instanceUuid } = require('./server.cjs');
 const { run: runSSH, isEndpoint } = require('./ssh.cjs');
 
 const terminal = new Set(['cancelled', 'succeeded', 'failed', 'review']);
 const preparing = j => j.stage === 'prepare';
 const sessionId = j => preparing(j) ? j.preparation.id : j.id;
+const { MCP_MAX_PARALLEL: maxParallel } = require('../autodl-helper.user.js');
+const projectOf = j => j.project ?? 'default';
+const owns = (j, uuid) => uuid && [j.uuid, j.target.sourceUuid].some(v => v?.toLowerCase() === uuid.toLowerCase());
+const active = j => !terminal.has(j.status);
 const syncInput = z.strictObject({
-  prepareV1: z.boolean().optional(),
+  catalogOnly: z.boolean().optional(), slot: z.int().min(0).max(maxParallel - 1).optional(),
+  prepareV1: z.boolean().optional(), cloneV1: z.boolean().optional(),
   account: z.string().min(1).max(256), client: z.uuid(), activeId: z.uuid().optional(),
   catalog: z.object({ instances: z.array(z.object({}).passthrough()), regions: z.array(z.object({}).passthrough()),
     gpus: z.array(z.string()), images: z.array(z.object({}).passthrough()) }).optional(),
@@ -30,13 +35,36 @@ function createQueue({ dir, now = Date.now, run = runSSH }) {
     fs.writeFileSync(file + '.tmp', JSON.stringify(db), { mode: 0o600, flush: true });
     fs.renameSync(file + '.tmp', file);
   };
-  let lastSeen, catalog, refresh = true, controller, supportsPrepare = false;
-  const connected = () => lastSeen !== undefined && now() - lastSeen < 60000;
-  const current = () => db.jobs.find(j => !terminal.has(j.status));
+  const controllers = new Map();
+  let lastSeen, parallelSeen, catalog, refresh = true, supportsPrepare = false, supportsClone = false;
+  // 后台标签页即使被节流或短暂卡顿，只要 Worker 心跳在 120 秒内到达即视为在线。
+  const STALE_MS = 120_000;
+  const connected = () => lastSeen !== undefined && now() - lastSeen < STALE_MS;
+  const parallel = () => parallelSeen !== undefined && now() - parallelSeen < STALE_MS;
+  const blocked = () => db.jobs.some(j => j.status === 'review' && !j.checked);
+  const supported = j => (!j.prepare || supportsPrepare) && (j.target.kind !== 'clone' || supportsClone);
+  function select(slot) {
+    const pending = db.jobs.filter(active);
+    const issued = pending.filter(j => j.issued);
+    // 未升级的队列记录和浏览器共用 0 号位置。关机确认前位置和实例均不释放。
+    const current = issued.find(j => (j.slot ?? 0) === slot);
+    if (current || blocked() || issued.length >= maxParallel) return current;
+    const projects = new Set();
+    for (const j of pending) {
+      const project = projectOf(j);
+      if (projects.has(project)) continue;
+      projects.add(project);
+      if (j.issued || !supported(j) || (project !== 'default' && !parallel())) continue;
+      if (issued.some(t => projectOf(t) === project || owns(t, j.uuid) || owns(t, j.target.sourceUuid) ||
+          (preparing(j) && preparing(t)))) continue;
+      return j;
+    }
+  }
   const logFile = j => path.join(dir, j.id + '.log');
   function info(j) {
     const { id, name, status, mode, uuid, boot, expiresAt, runUntil, exitCode, message, commandId, outcome } = j;
-    return { id, name, status, mode, stage: j.stage || 'gpu', preparation: j.preparation && { ...j.preparation },
+    return { id, name, project: projectOf(j), status, mode, stage: j.stage || 'gpu', preparation: j.preparation && { ...j.preparation },
+      ...(j.target.kind === 'clone' && { sourceUuid: j.target.sourceUuid }),
       uuid, boot, expiresAt, runUntil, exitCode, message, commandId, outcome, connected: connected() };
   }
   function stop(j, outcome, message) {
@@ -44,7 +72,7 @@ function createQueue({ dir, now = Date.now, run = runSSH }) {
     j.outcome = outcome;
     j.message = message;
     j.status = j.issued ? 'stopping' : outcome;
-    controller?.abort();
+    controllers.get(j.id)?.abort();
     save();
   }
   function expire() {
@@ -57,13 +85,13 @@ function createQueue({ dir, now = Date.now, run = runSSH }) {
     }
   }
   function review(j, message) {
-    controller?.abort();
+    controllers.get(j.id)?.abort();
     j.status = 'review';
     j.message = message || '无法确认实例归属或执行结果，请到控制台核对计费和运行状态';
     save();
   }
   function execute(j, command, requestId) {
-    if (!connected() || now() - j.seenAt > 60000 || j.status !== 'ready') throw Error('实例尚未就绪或连接已过期');
+    if (!connected() || now() - j.seenAt > STALE_MS || j.status !== 'ready') throw Error('实例尚未就绪或连接已过期');
     j.status = 'running';
     j.commandId = randomUUID();
     if (preparing(j)) {
@@ -76,7 +104,8 @@ function createQueue({ dir, now = Date.now, run = runSSH }) {
     }
     delete j.exitCode;
     save();
-    controller = new AbortController();
+    const controller = new AbortController();
+    controllers.set(j.id, controller);
     const token = j.commandId;
     const onOutput = text => fs.appendFileSync(logFile(j), text, { mode: 0o600 });
     const options = { id: token, host: j.host, port: j.port, command, signal: controller.signal,
@@ -106,6 +135,8 @@ function createQueue({ dir, now = Date.now, run = runSSH }) {
       j.status = 'uncertain';
       j.message = 'SSH 结果不明，禁止重跑。请核对远端日志，取消任务或等待运行时限';
       save();
+    }).finally(() => {
+      if (controllers.get(j.id) === controller) controllers.delete(j.id);
     });
   }
 
@@ -122,12 +153,24 @@ function createQueue({ dir, now = Date.now, run = runSSH }) {
   function accept(j, r) {
     if ((r.stage || 'gpu') !== (j.stage || 'gpu')) return review(j, '实例阶段不符，暂停操作');
     if (r.phase === 'review') return review(j, r.message);
+    if (db.jobs.some(t => t !== j && t.issued && active(t) && (owns(t, r.uuid) ||
+        (r.host && t.host?.toLowerCase() === r.host.toLowerCase() && t.port === r.port))))
+      return review(j, '实例或 SSH 地址已被其他任务占用');
+    const clone = j.target.kind === 'clone';
+    if (clone || j.target.kind === 'new') {
+      if ((r.uuid !== undefined && (!instanceUuid.safeParse(r.uuid).success ||
+          (clone && r.uuid.toLowerCase() === j.target.sourceUuid.toLowerCase()))) ||
+          (j.uuid && !r.uuid) || (j.boot && !r.boot) || (j.uuid && r.phase === 'cancelled'))
+        return review(j, '新实例或克隆副本归属或关机记录异常，暂停操作');
+      // 创建回执可能先于 GPU 启动。首次拿到实例 ID 就锁定，重启后仍不可更换。
+      if (!j.uuid && r.uuid) { j.uuid = r.uuid; save(); }
+    }
     if ((j.uuid && r.uuid && j.uuid !== r.uuid) || (j.boot && r.boot && j.boot !== r.boot))
       return review(j, '实例或启动记录已变更，暂停操作');
     if (r.phase === 'stopped' || r.phase === 'cancelled') {
       if (j.boot && (r.uuid !== j.uuid || r.boot !== j.boot || r.phase !== 'stopped'))
         return review(j, '关机结果与本轮实例不一致');
-      controller?.abort();
+      controllers.get(j.id)?.abort();
       if (preparing(j) && j.outcome === 'prepared' && j.status === 'stopping' && j.boot &&
           j.preparation.downloadExitCode === 0 && j.preparation.verifyExitCode === 0) return beginGpu(j);
       j.status = j.outcome || (r.phase === 'cancelled' ? 'cancelled' : 'failed');
@@ -135,20 +178,28 @@ function createQueue({ dir, now = Date.now, run = runSSH }) {
       j.message = j.outcome && j.message ? j.message + ' · ' + result : result;
       return save();
     }
-    if (r.phase === 'stopping') return stop(j, 'failed', '正在核对关机结果');
+    if (r.phase === 'stopping') return stop(j, 'failed', clone && r.message || '正在核对关机结果');
     if (j.status === 'stopping') return;
-    if (r.phase === 'waiting') {
+    if (r.phase === 'waiting' && !(clone && r.boot !== undefined)) {
       if (j.boot) return review(j, '插件丢失了当前实例的运行记录');
       j.message = r.message;
       return;
     }
     if (!r.uuid || !r.boot || r.boot > now() + 30000 || r.boot < j.issuedAt - 30000)
       return review(j, '无法验证本次开机时间');
+    if (r.phase === 'waiting') {
+      // 副本已计费，复制耗时纳入 runMs。在收到同一副本的 ready 之前不接受 SSH 地址。
+      if (j.status === 'copying') return;
+      if (j.status !== 'waiting') return review(j, '克隆副本已失去就绪状态');
+      Object.assign(j, { status: 'copying', boot: r.boot, runUntil: r.boot + j.runMs, message: r.message });
+      if (now() >= j.runUntil) return stop(j, 'failed', '克隆复制已超时，申请关闭副本');
+      return save();
+    }
     if (!preparing(j) && j.preparation && r.boot <= j.preparation.boot)
       return review(j, '未确认新的 GPU 开机时间');
-    if (j.boot && (j.host !== r.host || j.port !== r.port)) return review(j, 'SSH 地址发生变化');
+    if (j.boot && j.status !== 'copying' && (j.host !== r.host || j.port !== r.port)) return review(j, 'SSH 地址发生变化');
     j.seenAt = now();
-    if (j.boot && j.status !== 'verifying') return;
+    if (j.boot && j.status !== 'copying' && j.status !== 'verifying') return;
     Object.assign(j, { uuid: r.uuid, boot: r.boot, host: r.host, port: r.port, runUntil: r.boot + j.runMs });
     if (!isEndpoint(r.host, r.port) || now() >= j.runUntil)
       return stop(j, 'failed', 'SSH 地址无效或运行已超时，申请关机');
@@ -161,32 +212,36 @@ function createQueue({ dir, now = Date.now, run = runSSH }) {
     else save();
   }
   function sync(input) {
-    const { client, account, report, activeId, catalog: latest, prepareV1 } = syncInput.parse(input);
+    return { ...dispatch(syncInput.parse(input)), maxParallel };
+  }
+  function dispatch({ client, account, report, activeId, catalog: latest, prepareV1, cloneV1, slot, catalogOnly }) {
     if (db.client && (db.client !== client || db.account !== account)) throw Error('已绑定其他浏览器或账号，拒绝同步');
     if (!db.client) { Object.assign(db, { client, account }); save(); }
     lastSeen = now();
+    if (slot !== undefined) parallelSeen = lastSeen;
+    slot ??= 0;
     supportsPrepare = prepareV1 === true;
+    supportsClone = cloneV1 === true;
     if (latest) { catalog = { ...latest, updatedAt: now() }; refresh = false; }
     expire();
+    if (catalogOnly) return { job: null };
     const last = activeId && db.jobs.find(t => sessionId(t) === activeId);
     if (last?.status === 'review') {
       return last.checked ? { job: null, cleared: activeId } : { job: null, review: activeId };
     }
-    const j = current();
-    if (!j || db.jobs.some(t => t.status === 'review' && !t.checked)) return { job: null, catalog: refresh };
-    // 旧版插件会把所有申请按 GPU 处理，双阶段任务不能发给它。
-    if (j.prepare && !supportsPrepare) return { job: null, catalog: false };
+    const j = select(slot);
+    if (!j || !supported(j) || (activeId && activeId !== sessionId(j))) return { job: null, catalog: refresh };
     const id = sessionId(j);
     if (report && j.issued && report.id === id) accept(j, report);
     if (terminal.has(j.status) || sessionId(j) !== id) return { job: null, catalog: refresh };
     const allowCreate = !j.issued;
     if (allowCreate) {
-      Object.assign(j, { issued: true, issuedAt: now(), status: 'waiting' });
+      Object.assign(j, { slot, issued: true, issuedAt: now(), status: 'waiting' });
       save();
     }
     const { name, target, expiresAt, runMs } = j;
-    const action = j.status === 'waiting' ? 'acquire' : j.status === 'stopping' ? 'stop' : 'hold';
-    const job = { id, name, target, expiresAt, runMs, action, allowCreate };
+    const action = j.status === 'waiting' && !blocked() ? 'acquire' : j.status === 'stopping' ? 'stop' : 'hold';
+    const job = { id, name, project: projectOf(j), target, expiresAt, runMs, action, allowCreate };
     if (j.prepare) {
       job.stage = j.stage;
       if (!preparing(j)) job.previousBoot = j.preparation.boot;
@@ -197,20 +252,23 @@ function createQueue({ dir, now = Date.now, run = runSSH }) {
     const a = validate(op, args);
     expire();
     if (op === 'status' && !a.id) return { paired: !!db.client, connected: connected(),
-      supportsPrepare: connected() && supportsPrepare, jobs: db.jobs.map(info) };
+      maxParallel, supportsParallel: connected() && parallel(),
+      supportsPrepare: connected() && supportsPrepare, supportsClone: connected() && supportsClone, jobs: db.jobs.map(info) };
     if (op === 'catalog') {
       refresh = true;
       return { connected: connected(), catalog: catalog || null, message: '已请求刷新，插件同步后再次查询' };
     }
     if (op === 'submit') {
-      const existing = db.jobs.find(t => t.requestId === a.requestId);
+      const existing = db.jobs.find(t => projectOf(t) === projectOf(a) && t.requestId === a.requestId);
       if (existing) {
-        if (!!a.prepare !== !!existing.prepare || Object.keys(a).some(k => JSON.stringify(a[k]) !== JSON.stringify(existing[k]))) throw Error('同一提交 ID 的参数不同');
+        if (!!a.prepare !== !!existing.prepare || Object.keys(a).some(k => k !== 'project' && JSON.stringify(a[k]) !== JSON.stringify(existing[k]))) throw Error('同一提交 ID 的参数不同');
         return info(existing);
       }
       if (!connected()) throw Error('请先在已登录的 AutoDL 页配对并保持页面打开');
+      if (projectOf(a) !== 'default' && !parallel()) throw Error('多项目并行需更新至 v1.6.0 并刷新所有 AutoDL 标签页');
       if (a.prepare && !supportsPrepare) throw Error('无卡准备需要 v1.4.0 或更高版本，请更新脚本并刷新所有 AutoDL 标签页');
-      if (db.jobs.some(t => t.status === 'review' && !t.checked)) throw Error('先核对异常实例，再解除保护');
+      if (a.target.kind === 'clone' && !supportsClone) throw Error('克隆抢卡需要 v1.5.0 或更高版本，请更新脚本并刷新所有 AutoDL 标签页');
+      if (blocked()) throw Error('先核对异常实例，再解除保护');
       const j = { ...a, id: randomUUID(), status: 'queued', requests: [], uuid: a.target.uuid,
         stage: a.prepare ? 'prepare' : 'gpu', expiresAt: now() + a.waitMinutes * 60000,
         runMs: (a.prepare?.runMinutes ?? a.runMinutes) * 60000 };
@@ -264,7 +322,7 @@ function createQueue({ dir, now = Date.now, run = runSSH }) {
   }
   const timer = setInterval(expire, 1000);
   timer.unref();
-  return { rpc, sync, close() { clearInterval(timer); controller?.abort(); } };
+  return { rpc, sync, close() { clearInterval(timer); for (const c of controllers.values()) c.abort(); } };
 }
 
 module.exports = { createQueue };

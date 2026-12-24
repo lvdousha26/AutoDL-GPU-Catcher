@@ -16,6 +16,8 @@ const config = {
   maxGpuPriceYuan: 2.15
 };
 const fresh = overrides => ({ ...batch, target: { kind: 'new', config: { ...config, ...overrides } } });
+const clone = { kind: 'clone', sourceUuid: 'source-1',
+  config: { gpus: ['RTX 5090'], gpuCount: 1, maxGpuPriceYuan: 3.24, minCpuCores: 8 } };
 const prepare = { command: 'python download.py', verify: 'sha256sum -c weights.sha256', runMinutes: 30 };
 
 test('submit 仅接受显式计费确认、有界时间和适合当前模式的命令', () => {
@@ -55,6 +57,22 @@ test('新实例必须提供有效地区、镜像和正数价格上限，沿用�
     { regions: [{ name: '北京', signs: ['bj1'] }] }, { regions: [{ ...config.regions[0], signs: [] }] },
     { image: { type: 'other', uuid: 'base-1' } }, { image: { ...config.image, extra: true } }
   ]) assert.throws(() => validate('submit', fresh(invalid)));
+});
+
+test('克隆仅允许普通源和受限筛选条件，默认不扩盘，禁止指定地区、镜像或无卡准备', () => {
+  const task = { ...batch, target: clone };
+  const parsed = validate('submit', task);
+  assert.equal(parsed.target.config.expandGb, 0);
+  assert.equal(parsed.target.config.minCpuCores, 8);
+  assert.deepEqual(validate('submit', parsed), parsed);
+  assert.throws(() => validate('submit', { ...task, prepare }), /仅支持已关机/);
+  for (const extra of [{ sourceUuid: 'pro-1' }, { sourceUuid: '' }, { sourceUuid: undefined }, { uuid: 'other' }])
+    assert.throws(() => validate('submit', { ...task, target: { ...clone, ...extra } }));
+  for (const fields of [
+    { image: config.image }, { regions: config.regions }, { maxGpuPriceYuan: undefined }, { maxGpuPriceYuan: 0 },
+    { maxGpuPriceYuan: 3.2471 }, { minGpuPriceYuan: 4 }, { expandGb: -1 }, { minCpuCores: -1 }, { gpus: [] },
+    { driver: { mode: 'minimum', value: 'unknown' } }
+  ]) assert.throws(() => validate('submit', { ...task, target: { ...clone, config: { ...clone.config, ...fields } } }));
 });
 
 test('所有任务操作要求任务 UUID，exec 拒绝越界命令和额外端点', () => {
@@ -105,4 +123,13 @@ test('通过 SDK 客户端列出并调用八个工具，不合法的输入不会
   const prepared = await client.callTool({ name: 'autodl_submit', arguments: { ...batch, prepare } });
   assert.ok(!prepared.isError);
   assert.deepEqual(calls.at(-1), ['submit', { ...batch, prepare }]);
+  assert.equal(schema.properties.project.type, 'string');
+  assert.ok(!schema.required.includes('project'));
+  for (const project of ['', '   ', '../bad', 'a'.repeat(65), 3])
+    assert.throws(() => validate('submit', { ...batch, project }));
+  const task = { ...batch, project: '实验-A', target: clone };
+  assert.match(JSON.stringify(schema.properties.target), /sourceUuid/);
+  const cloned = await client.callTool({ name: 'autodl_submit', arguments: task });
+  assert.ok(!cloned.isError);
+  assert.deepEqual(calls.at(-1), ['submit', validate('submit', task)]);
 });

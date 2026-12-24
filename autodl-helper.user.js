@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AutoDL 抢卡脚本
 // @namespace    autodl-card-helper
-// @version      1.4.0
+// @version      1.6.2
 // @homepageURL  https://github.com/lvdousha26/AutoDL-GPU-Catcher
 // @supportURL   https://github.com/lvdousha26/AutoDL-GPU-Catcher
 // @updateURL    none
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.4.0';
+  const VERSION = '1.6.2';
   const NAME = 'AutoDL 抢卡脚本';
   const KEY = 'autodl-helper-v1';
   const GiB = 1024 ** 3;
@@ -98,6 +98,7 @@
     return { min: c.minGpuPriceYuan ?? c.exactGpuPriceYuan ?? 0, max: c.maxGpuPriceYuan ?? c.exactGpuPriceYuan ?? 0 };
   }
   function matchesPrice(quote, c) {
+    if (!Number.isFinite(quote?.gpuHourlyMilli) || quote.gpuHourlyMilli < 0) return false;
     const { min, max } = priceRange(c);
     return (!min || quote.gpuHourlyMilli >= Math.round(min * 1000) * c.gpuCount) &&
       (!max || quote.gpuHourlyMilli <= Math.round(max * 1000) * c.gpuCount);
@@ -151,6 +152,7 @@
   const nonGpuBusy = rows => rows.some(r => isNonGpuRunning(r) ||
     (r.status === 'running' && (r.is_non_gpu === true || r.payload === 'non_gpu')));
   function cloneSourceConfig(source, snapshot, regions) {
+    if (snapshot.instance_uuid && snapshot.instance_uuid !== source.uuid) throw new Error('克隆快照与源实例不一致');
     const machine = snapshot.machine_info_snapshot, image = snapshot.image;
     const region = groupRegions(regions).find(r => r.signs.includes(source.region_sign));
     const gpu = machine?.gpu_name || source.snapshot_gpu_alias_name;
@@ -173,19 +175,24 @@
     const base = Number(machine.max_instance_disk_size);
     if (!Number.isFinite(base) || base <= 0) return null;
     const expandGb = Math.max(c.expandGb, Math.ceil(Math.max(0, c.sourceDataBytes - base) / GiB));
+    if (c.maxExpandGb !== undefined && expandGb > c.maxExpandGb) return null;
     return { ...c, expandGb };
   }
   function applyCloneFilters(sourceConfig, filters) {
     if (!filters) return sourceConfig; // 兼容已保存的旧版克隆任务。
     const c = { ...sourceConfig, gpus: [...filters.gpus], gpuCount: filters.gpuCount,
       driver: { ...filters.driver }, minExpandGb: filters.minExpandGb, minMemoryGb: filters.minMemoryGb || 0,
-      expandGb: Math.max(sourceConfig.expandGb, filters.expandGb) };
+      minCpuCores: filters.minCpuCores, minCpuPerGpu: filters.minCpuPerGpu,
+      minGpuPriceYuan: filters.minGpuPriceYuan, maxGpuPriceYuan: filters.maxGpuPriceYuan,
+      // 手动任务沿用实际扩容量。MCP 只购买容纳源盘必需的容量，并受授权上限约束。
+      maxExpandGb: filters.maxExpandGb,
+      expandGb: filters.maxExpandGb === undefined ? Math.max(sourceConfig.expandGb, filters.expandGb) : 0 };
     validateNew({ ...c, image: { uuid: 'source-instance' } });
     return c; // 地区、镜像及源盘容量始终由源实例决定。
   }
   function clonePayload(task, machine) {
     const c = cloneTargetConfig(task.config, machine);
-    if (!c) throw new Error('目标主机的数据盘容量未知');
+    if (!c) throw new Error('目标主机的数据盘容量未知或超出扩容上限');
     const payload = createPayload({ ...task, config: c }, machine);
     payload.instance_uuid = task.sourceUuid;
     Object.assign(payload.instance_info, c.cloneImage, { copy_data_disk_after_clone: true,
@@ -248,8 +255,13 @@
       const data = await this.call('/api/v1/order/price/preview', payload.price_info, task.account);
       // 与官网一致，最后一条 instance 折扣记录给出最终 GPU 费用。
       const instance = data.discount_list.filter(d => d.product_type === 'instance').at(-1);
-      const gpuHourlyMilli = instance ? instance.origin_price - instance.total_reduction : data.origin_price;
-      if (!(gpuHourlyMilli >= 0)) throw new ApiError('未读到有效折后报价', 'InvalidPrice');
+      const amount = value => {
+        if (typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value)) value = Number(value);
+        if (!Number.isFinite(value) || value < 0) throw new ApiError('未读到有效折后报价', 'InvalidPrice');
+        return value;
+      };
+      const gpuHourlyMilli = instance
+        ? amount(amount(instance.origin_price) - amount(instance.total_reduction)) : amount(data.origin_price);
       return { gpuHourlyMilli, diskDailyMilli: data.data_disk_info?.data_disk_deal_daily_price || 0 };
     }
     create(task, m) { return this.call('/api/v1/order/instance/create/payg', createPayload(task, m), task.account); }
@@ -262,7 +274,8 @@
   // 保活只处理正常关机的普通容器。控制台时间可能是 ISO 文本或可空时间对象。
   const HOUR = 3_600_000, DAY = 24 * HOUR, POWER_TIMEOUT = 180_000, CLOCK_SKEW = 30_000;
   const validDays = days => Number.isInteger(days) && days >= 1 && days <= 13;
-  const ordinary = uuid => typeof uuid === 'string' && !!uuid.trim() && !uuid.startsWith('pro-');
+  const ordinary = uuid => typeof uuid === 'string' && !!uuid.trim() && !/^pro-/i.test(uuid);
+  const sameUuid = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
   function instanceTime(raw) {
     if (raw && typeof raw === 'object') raw = raw.Valid === false ? null : raw.Time;
     if (typeof raw !== 'string') return 0;
@@ -280,15 +293,20 @@
   }
   const getKeeper = (s, account) => s.keepers?.find(k => k.account === account);
   const keeperBusy = (k, uuid) => !!uuid && (k?.cycle?.uuid === uuid || ((k?.enabled || k?.error) && k.uuids.includes(uuid)));
+  const MCP_MAX_PARALLEL = 3;
   const mcpKey = KEY + '-mcp';
-  function mcpReservation(account) {
-    if (typeof GM_getValue !== 'function') return;
-    const state = GM_getValue(mcpKey, null)?.state;
-    if (state?.id && state.account === account && !['cancelled', 'stopped'].includes(state.phase)) return state;
+  // 0 号位置保留旧版记录，其余位置仅保存任务状态，不复制配对密钥。
+  const mcpSlots = link => [link, ...(link?.slots || [])];
+  const mcpDone = s => !s?.id || ['cancelled', 'stopped', 'review'].includes(s.phase);
+  const mcpBusy = link => mcpSlots(link).some(entry => !mcpDone(entry?.state));
+  function mcpReservations(account) {
+    if (typeof GM_getValue !== 'function') return [];
+    return mcpSlots(GM_getValue(mcpKey, null)).map(entry => entry?.state)
+      .filter(state => state?.id && state.account === account && !['cancelled', 'stopped'].includes(state.phase));
   }
-  function mcpReserved(account, uuid, name) {
-    const state = mcpReservation(account);
-    return !!state && ((uuid && state.uuid === uuid) || name === 'ADLH-MCP-' + state.id);
+  function mcpReserved(account, uuid, name, ownJob) {
+    return mcpReservations(account).some(state => state.id !== ownJob &&
+      (sameUuid(state.uuid, uuid) || sameUuid(state.sourceUuid, uuid) || name === 'ADLH-MCP-' + state.id));
   }
   const hasGpuTask = (s, account, uuid, name) => s.tasks.some(t => active(t) && t.account === account &&
     (t.instanceUuid === uuid || t.sourceUuid === uuid || (name && t.marker === name && !t.instanceUuid)));
@@ -374,7 +392,7 @@
         t = this.read().tasks.find(t => t.id === id);
         if (awaitingReconciliation(t)) { await this.reconcileCancelled(id, rows); return; }
         if (!t || !active(t)) return;
-        if (mcpReserved(t.account, t.sourceUuid || t.instanceUuid)) {
+        if (mcpReserved(t.account, t.sourceUuid || t.instanceUuid, t.marker, t.id)) {
           await this.message(id, 'Codex 正在使用此实例，暂停抢卡'); return;
         }
         if (['new', 'clone'].includes(t.kind) && !t.instanceUuid) {
@@ -408,7 +426,7 @@
             const inventory = await this.api.machines(t.config, t.account);
             const machines = t.kind === 'clone' ? sortMachines(inventory.filter(m => {
               const c = cloneTargetConfig(t.config, m);
-              return c && m.machine_id !== rows.find(r => r.uuid === t.sourceUuid)?.machine_id && matchesMachine(m, c);
+              return c && m.machine_id && String(m.machine_id) !== String(rows.find(r => r.uuid === t.sourceUuid)?.machine_id) && matchesMachine(m, c);
             }), t.config) : sortMachines(inventory, t.config);
             if (!machines.length) { await this.message(id, '等待符合条件的空闲 GPU'); return; }
             let machine, quote;
@@ -502,8 +520,7 @@
         return rows;
       };
       const busy = rows => {
-        const mcp = mcpReservation(account);
-        return nonGpuBusy(rows) || (mcp?.stage === 'prepare' && mcp.requestedAt);
+        return nonGpuBusy(rows) || mcpReservations(account).some(mcp => mcp.stage === 'prepare' && mcp.requestedAt);
       };
       let writing = false;
       try {
@@ -607,25 +624,42 @@
     }
   }
   // MCP 仅借用原引擎的选机、报价和下单步骤。独立状态不进入普通任务轮询。
-  async function mcpCreate({ job, account, api, state, save, now, rows, marker, confirmOrder }) {
-    const s = fresh(), { id, name, target: { config } } = job;
-    const t = { id, name, marker, kind: 'new', account, config, status: 'active' };
+  async function mcpCreate({ job, account, api, state, save, now, rows, marker, confirmOrder, sourceValid }) {
+    const s = fresh(), { id, name, target: { kind, sourceUuid, config } } = job;
+    const t = { id, name, marker, kind, account, status: 'active' };
+    const cloning = kind === 'clone';
+    if (cloning) {
+      t.sourceUuid = sourceUuid;
+      t.targetFilters = { ...config, maxExpandGb: config.expandGb };
+    } else t.config = config;
     s.tasks.push(t);
+    let sourceChanged = false;
+    // 不向临时引擎提供任何电源操作。源实例必须在选机前和下单时都处于关机状态。
     const limited = {
       instances: async () => rows,
+      snapshot: (...args) => api.snapshot(...args),
+      regions: (...args) => api.regions(...args),
       machines: (...args) => api.machines(...args),
       quote: (...args) => api.quote(...args),
-      create: async (task, machine) => {
+      [cloning ? 'clone' : 'create']: async (task, machine) => {
+        if (cloning) {
+          const latest = await api.instances(account);
+          if (!sourceValid(latest) || latest.some(r => r.name === marker)) {
+            sourceChanged = true;
+            throw new ApiError('源实例或克隆标记发生变化');
+          }
+        }
         if (!await confirmOrder() || now() >= job.expiresAt) throw new ApiError('本轮未获下单许可');
-        state.requestedAt = task.intent.at;
+        state.requestedAt = now();
         state.machineId = task.intent.machineId;
         save();
-        return api.create(task, machine);
+        return cloning ? api.clone(task, machine) : api.create(task, machine);
       }
     };
     await new Engine({ api: limited, read: () => s, update: fn => fn(s), now }).step(id);
     // 只有明确拒绝才允许下次重试。超时或刷新后只可用唯一标记查找。
     if (!t.intent && !t.instanceUuid) delete state.requestedAt;
+    if (sourceChanged || (cloning && sameUuid(t.instanceUuid, sourceUuid))) return null;
     if (ordinary(t.instanceUuid)) state.uuid = t.instanceUuid;
     return state.requestedAt ? '只读核对新实例' : t.errors ? '下单前检查失败，稍后重试' : t.message;
   }
@@ -633,6 +667,7 @@
   async function advanceMcp({ job, state, account, api, save, read, confirmOrder, now = Date.now }) {
     const { id, target, action, expiresAt, runMs, stage = 'gpu', previousBoot } = job;
     const prepare = stage === 'prepare', mode = prepare ? '无卡准备' : 'GPU';
+    const existing = target.kind === 'existing', cloning = target.kind === 'clone';
     const identity = prepare ? { id, stage } : { id };
     const marker = 'ADLH-MCP-' + id;
     const review = message => report('review', message);
@@ -645,27 +680,33 @@
     if (!account || !id || (state.id && (state.id !== id || state.account !== account)))
       return { ...identity, phase: 'review', message: 'MCP 账号或任务不匹配，未操作实例' };
     if (!state.id) {
-      Object.assign(state, { id, account, kind: target.kind, uuid: target.uuid, phase: 'waiting', stage, previousBoot });
+      Object.assign(state, { id, account, kind: target.kind, uuid: existing ? target.uuid : undefined,
+        sourceUuid: cloning ? target.sourceUuid : undefined, phase: 'waiting', stage, previousBoot });
       if (!job.allowCreate) return review('本地任务记录缺失，禁止重发');
       save();
     }
-    const existing = target.kind === 'existing';
     if ((state.stage ?? 'gpu') !== stage || !['prepare', 'gpu'].includes(stage) ||
         (prepare && !existing) || state.previousBoot !== previousBoot ||
         (previousBoot !== undefined && (!existing || prepare || !Number.isSafeInteger(previousBoot) || previousBoot <= 0)))
       return review('MCP 准备阶段或启动记录不匹配');
     if (['review', 'cancelled', 'stopped'].includes(state.phase)) return report(state.phase, state.message);
-    if (!['existing', 'new'].includes(target.kind) || state.kind !== target.kind ||
+    if (!['existing', 'new', 'clone'].includes(target.kind) || state.kind !== target.kind ||
+        (cloning && (!ordinary(target.sourceUuid) || state.sourceUuid !== target.sourceUuid ||
+          sameUuid(state.uuid, state.sourceUuid) || target.uuid !== undefined)) ||
         (existing && (!ordinary(state.uuid) || state.uuid !== target.uuid)) ||
         !['acquire', 'hold', 'stop'].includes(action) || !Number.isFinite(expiresAt) || !Number.isFinite(runMs) || runMs <= 0)
       return review('MCP 参数或目标异常');
+    // 刷新或中断后没有受理回执。实例列表可能滞后，也不能证明是谁开了机。
+    if (existing && state.requestedAt && !state.accepted)
+      return review('上次开机缺少受理回执，禁止重发或接管，请核对实例和费用');
     if (action === 'stop' || (!state.boot && now() >= expiresAt)) state.stop = true;
     if (!state.requestedAt && state.stop) return report('cancelled', '申请前已停止');
     if (!state.requestedAt && action === 'hold') return report('waiting', '尚未申请');
     const pending = message => report(state.stop ? 'stopping' : 'waiting', message);
     const conflict = row => {
       const s = read();
-      return keeperBusy(getKeeper(s, account), row.uuid) || hasGpuTask(s, account, row.uuid, row.name);
+      return mcpReserved(account, row.uuid, row.name, id) ||
+        keeperBusy(getKeeper(s, account), row.uuid) || hasGpuTask(s, account, row.uuid, row.name);
     };
     let rows;
     try { rows = await api.instances(account); }
@@ -673,21 +714,37 @@
       if (state.boot && !state.stop) throw new Error('实例核对失败，稍后重试');
       return pending('无法查询实例，稍后重试');
     }
-    const matches = rows.filter(r => (state.uuid && r.uuid === state.uuid) || (!existing && r.name === marker));
+    const markerMatches = r => r.name === marker || (typeof r.name === 'string' && r.name.length >= 16 && marker.startsWith(r.name));
+    const matches = state.uuid ? rows.filter(r => r.uuid === state.uuid)
+      : rows.filter(r => !existing && markerMatches(r));
     if (matches.length > 1) return review('发现重复实例或同名标记');
     const row = matches[0];
-    if (row && (!ordinary(row.uuid) || (state.uuid && row.uuid !== state.uuid) || conflict(row)))
+    if (row && (!ordinary(row.uuid) || (cloning && sameUuid(row.uuid, state.sourceUuid)) ||
+        (state.uuid && row.uuid !== state.uuid) || conflict(row)))
       return review('目标不符，或与普通任务、保活冲突');
     const lastBoot = state.boot || previousBoot;
     if (row?.status === 'shutdown' && lastBoot && instanceTime(row.started_at) > lastBoot)
       return review('发现更新的启动记录，请核对实例后再继续');
     if (!state.requestedAt) {
       if (now() >= expiresAt) return report('cancelled', '抢卡等待已超时');
+      if (state.nextPowerAt && now() < state.nextPowerAt)
+        return pending('距下次开机重试还有 ' + Math.ceil((state.nextPowerAt - now()) / 1000) + ' 秒');
       if (!existing) {
         if (row) return review('未下单即发现同名标记，拒绝接管');
-        try { validateNew(target.config); } catch { return review('新实例配置无效'); }
+        try { (cloning ? validateCloneFilters : validateNew)(target.config); }
+        catch { return review('新建或克隆配置无效'); }
         if (!(target.config.maxGpuPriceYuan > 0)) return review('未设置单卡价格上限');
-        return pending(await mcpCreate({ job, account, api, state, save, now, rows, marker, confirmOrder }));
+        const source = rows.find(r => r.uuid === state.sourceUuid);
+        const sourceValid = list => {
+          const sources = list.filter(r => r.uuid === state.sourceUuid);
+          const current = sources[0];
+          return sources.length === 1 && current.status === 'shutdown' && current.machine_id &&
+            String(current.machine_id) === String(source.machine_id) && current.region_sign === source.region_sign &&
+            instanceTime(current.stopped_at) === instanceTime(source.stopped_at) && !conflict(current);
+        };
+        if (cloning && !sourceValid(rows)) return review('克隆源须为已关机且无抢卡或保活冲突的普通实例');
+        const message = await mcpCreate({ job, account, api, state, save, now, rows, marker, confirmOrder, sourceValid });
+        return message === null ? review('源实例或克隆目标异常，已暂停操作') : pending(message);
       }
       if (row?.status !== 'shutdown') return review('只允许启动原本已关机的普通实例');
       if (prepare && (nonGpuBusy(rows) || getKeeper(read(), account)?.cycle))
@@ -701,21 +758,30 @@
         else await api.powerOn(state.uuid, account);
       }
       catch (e) {
-        if (!(e instanceof ApiError && e.uncertain === false)) return review('未确认开机受理，请核对计费');
-        delete state.requestedAt;
-        return pending('开机未受理，等待' + mode + '开机');
+        if (e instanceof ApiError && e.uncertain === false && e.code === 'MachineGpuNumUpdateFailed') {
+          delete state.requestedAt;
+          state.nextPowerAt = now() + 15_000;
+          return pending('GPU 库存不足，开机未受理，15 秒后重试');
+        }
+        if (e instanceof ApiError && ['AuthorizeFailed', 'AccountChanged', 'TORecharge', 'TORealName', 'HTTP401', 'HTTP403'].includes(e.code))
+          return review('开机被账号状态拦截，请核对登录、实名和余额');
+        return review('未确认开机受理，禁止重发或接管，请核对实例和费用');
       }
+      delete state.nextPowerAt;
       state.accepted = true;
       return pending('等待' + mode + '开机');
     }
 
-    if (existing && !state.accepted) return review('开机申请中断，不能确认本次启动');
-    if (!state.boot && now() - state.requestedAt > POWER_TIMEOUT) return review('启动超时，请核对计费');
+    // 系统盘克隆可能超过普通开机的三分钟。取消后仍须核对迟到的副本，不能遗留已启动的实例。
+    const powerDeadline = (cloning ? expiresAt : state.requestedAt) + POWER_TIMEOUT;
+    if (!state.boot && now() > powerDeadline && !(cloning && row?.status === 'running'))
+      return review('启动超时，请核对计费');
     if (state.offAt && now() - state.offAt > POWER_TIMEOUT && row?.status !== 'shutdown') return review('关机结果不明，禁止重发');
     if (!row) return state.boot ? review('实例已消失') : pending('等待实例进入列表');
-    if (!existing && (row.name !== marker || (row.machine_id && row.machine_id !== state.machineId)))
-      return review('实例名称或主机不匹配');
+    // 已锁定实例 UUID 后只以 UUID 认定归属：AutoDL 可能截断或改写名称，克隆复制期间也可能换宿主机或暂无 machine_id。
+    if (!existing && row.machine_id) state.machineId = row.machine_id;
     state.uuid = row.uuid;
+    if (cloning && row.status === 'created_clone_failed') return review('克隆失败，请核实副本与费用');
     if (row.status === 'shutdown' && state.boot) {
       const stoppedAt = keeperInfo(row, 1, now()).stoppedAt;
       if (stoppedAt < (state.offAt || state.boot) - CLOCK_SKEW || stoppedAt > now() + CLOCK_SKEW || stoppedAt <= (state.stoppedAt || 0))
@@ -735,7 +801,10 @@
     if (!state.boot && now() >= expiresAt) state.stop = true;
     state.boot = boot;
     if (state.offAt) return pending('已请求关机，等待读回');
+    const copyFailed = cloning && ['Failed', 'Fail', 'Error'].includes(row.additional_info?.copy_data_disk_after_clone_status);
+    if (copyFailed) state.stop = true;
     if (!state.stop && now() < boot + runMs) {
+      if (cloning && !cloneDataReady(row)) return pending('副本已启动，等待数据盘复制完成');
       const endpoint = source => {
         const socket = source.ssh_socket || source.socket;
         const pair = typeof socket === 'string' && /^([\w.-]+):(\d+)$/.exec(socket);
@@ -751,6 +820,8 @@
           if (snapshot && (!snapshot.instance_uuid || snapshot.instance_uuid === row.uuid)) state.row = endpoint(snapshot);
         } catch { /* 不转发接口内容。队列拿不到 SSH 地址时请求安全关机。 */ }
       }
+      if (!state.row || !/^[\w.-]{1,253}$/.test(state.row.host) || !(Number(state.row.port) > 0))
+        return pending('实例运行中，等待 SSH 地址分配');
       return report('ready', '本轮' + mode + '已就绪');
     }
     state.stop = true;
@@ -758,7 +829,7 @@
     pending('正在请求关机');
     try { await api.powerOff(state.uuid, account); }
     catch { return pending('关机请求结果不明，只读核对'); }
-    return pending('等待确认关机');
+    return pending(copyFailed ? '数据盘复制失败，等待确认副本关机' : '等待确认关机');
   }
 
 
@@ -770,6 +841,15 @@
   }
   function validateNew(c) {
     if (!c.gpus?.length || !c.regions?.length || !c.image?.uuid) throw new Error('请选择 GPU、地区和镜像');
+    validateFilters(c);
+  }
+  function validateCloneFilters(c) {
+    if (!Array.isArray(c.gpus) || !c.gpus.length || 'regions' in c || 'image' in c)
+      throw new Error('克隆需指定 GPU，地区与镜像由源实例决定');
+    if (!(c.maxGpuPriceYuan > 0)) throw new Error('克隆须设置单卡价格上限');
+    validateFilters(c);
+  }
+  function validateFilters(c) {
     if (!Number.isInteger(c.gpuCount) || c.gpuCount < 1) throw new Error('GPU 数量必须为正整数');
     if (![c.minExpandGb, c.expandGb].every(x => Number.isInteger(x) && x >= 0)) throw new Error('磁盘容量必须为非负整数');
     if (c.minMemoryGb !== undefined && (!Number.isFinite(c.minMemoryGb) || c.minMemoryGb < 0)) throw new Error('最低内存容量必须为非负数');
@@ -783,11 +863,96 @@
     if (c.driver.mode === 'exact' && !c.driver.value.split(/[,，\s]+/).filter(Boolean).length) throw new Error('请等待驱动加载完成并选择指定版本');
     if (c.driver.mode === 'exact' && c.driver.value.split(/[,，\s]+/).filter(Boolean).some(v => compareVersion(v, '0') === null)) throw new Error('驱动版本请用数字和点，多版本用逗号分隔');
   }
+  async function syncMcpSlots(link, { api, read, save, valid, request, catalog, now }) {
+    const { account } = link;
+    const poll = entry => ({ activeId: entry.state?.id, report: entry.report });
+    // 首次握手兼容单任务后台。仅在签名响应声明支持后轮询其他位置。
+    let first, error;
+    try {
+      first = await request(poll(link));
+      if (!valid()) return ['账号已切换'];
+      if (first.maxParallel === MCP_MAX_PARALLEL)
+        link.slots ??= Array.from({ length: MCP_MAX_PARALLEL - 1 }, () => ({}));
+      save();
+    } catch (e) { error = e; }
+
+    async function step(entry, slot) {
+      const send = payload => request(slot ? { ...payload, slot } : payload);
+      let reply;
+      try {
+        if (error) throw error;
+        if (slot && first.maxParallel !== MCP_MAX_PARALLEL) throw new Error('后台需要更新以支持并行任务');
+        reply = slot ? await send(poll(entry)) : first;
+        if (!valid()) return;
+        if (reply.cleared && reply.cleared === entry.state?.id) {
+          delete entry.state; delete entry.job; delete entry.report; save();
+        }
+        if (reply.review && reply.review === entry.state?.id) {
+          entry.state.phase = 'review';
+          entry.state.message = '请到控制台核实实例与费用';
+          save();
+        }
+        if (!slot && !first.maxParallel && !reply.job && reply.catalog && mcpDone(entry.state) && !reply.review) {
+          const data = await catalog();
+          if (!valid()) return;
+          reply = await send({ catalog: data });
+        }
+      } catch (e) {
+        // 后台离线时各自按原时限收尾，绝不发起新订单。
+        if (!entry.state?.requestedAt || mcpDone(entry.state)) return e.message;
+        reply = { job: { ...entry.job, action: entry.state.stop ? 'stop' : 'hold', allowCreate: false } };
+      }
+      const job = reply.job;
+      if (!job) {
+        if (entry.state?.phase === 'review') return '需核对 · ' + entry.state.message;
+        if (entry.state && mcpDone(entry.state)) {
+          delete entry.job; delete entry.state; delete entry.report; save();
+        }
+        return;
+      }
+      if (entry.state?.id !== job.id && !mcpDone(entry.state)) return '本轮任务尚未收尾，请核对实例';
+      if (entry.state?.id !== job.id) entry.state = {};
+      entry.job = job;
+      delete entry.report;
+      try {
+        const confirmOrder = async () => {
+          const current = await send({ activeId: job.id });
+          return valid() && current.job?.id === job.id && current.job.stage === job.stage &&
+            current.job.action === 'acquire';
+        };
+        const advance = job => advanceMcp({ job, state: entry.state, account, api, save, read, confirmOrder, now });
+        const report = await advance(job);
+        // 就绪报告只在本轮核对实例后发出，休眠恢复时不重放。
+        if (['ready', 'review'].includes(report.phase) || (job.target.kind === 'clone' && report.phase === 'waiting' && report.boot)) {
+          const next = await send({ activeId: job.id, report });
+          if (next.job?.id === job.id && next.job.stage === job.stage && next.job.action === 'stop')
+            entry.report = await advance(next.job);
+        } else entry.report = report;
+        save();
+        return (job.project || 'default') + ' · ' + job.name + ' · ' + entry.state.message;
+      } catch {
+        save();
+        return 'MCP 实例核对失败，稍后重试';
+      }
+    }
+    // 一个位置的异常不能提前释放跨标签页锁，须等其他位置结束。
+    const results = await Promise.allSettled(mcpSlots(link).map(step));
+    const messages = results.map(r => r.status === 'fulfilled' ? r.value : 'MCP 同步异常，请核实实例');
+    // 刷新目录不能消费新任务的首次下单许可。
+    if (first?.maxParallel && first.catalog && valid()) {
+      try {
+        const data = await catalog();
+        if (valid()) await request({ catalogOnly: true, catalog: data });
+      } catch { messages.push('MCP 目录刷新失败'); }
+    }
+    return [...new Set(messages.filter(Boolean))];
+  }
+
   // 无需构建即可在 Node 中测试业务逻辑；浏览器执行从此处开始。
   if (typeof module === 'object' && module.exports) {
-    module.exports = { VERSION, NAME, DEFAULT_SETTINGS, Api, ApiError, Engine, advanceMcp, fresh, getKeeper, setKeeper, disableKeeper, keeperInfo,
+    module.exports = { VERSION, NAME, MCP_MAX_PARALLEL, DEFAULT_SETTINGS, Api, ApiError, Engine, advanceMcp, syncMcpSlots, mcpBusy, fresh, getKeeper, setKeeper, disableKeeper, keeperInfo,
       compareVersion, matchesMachine, sortMachines, createPayload,
-      cloneSourceConfig, cloneTargetConfig, clonePayload, cloneDataReady, applyCloneFilters,
+      cloneSourceConfig, cloneTargetConfig, clonePayload, cloneDataReady, applyCloneFilters, validateCloneFilters,
       groupRegions, regionalGpuOptions, availableDrivers, instanceDisplay, flattenImages, isGpuRunning, serverChanUrl, validateNew, canRemoveTask, removeTask, priceRange, matchesPrice }; return;
   }
   if (window.top !== window.self || document.getElementById('autodl-helper-host')) return;
@@ -916,8 +1081,11 @@
     :host{all:initial;font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif;color:#24334a}
     *{box-sizing:border-box}button,input,select{font:inherit}button{cursor:pointer;border:1px solid #d5dfeb;border-radius:7px;padding:5px 10px;background:#fff;color:#24334a}
     button:hover{background:#edf3fa}button:disabled{opacity:.5;cursor:wait}.primary{background:#225bd6;color:white;border-color:#225bd6}.primary:hover{background:#1949b4}.danger{color:#ba2c36}
-    .launcher{position:fixed;right:22px;bottom:24px;z-index:2147483646;box-shadow:0 4px 20px #1233;padding:12px 18px}
-    .panel{position:fixed;right:22px;bottom:80px;width:min(600px,calc(100vw - 24px));max-height:80vh;overflow:auto;background:#fff;border:1px solid #d5dfeb;border-radius:14px;box-shadow:0 14px 60px #10203940;z-index:2147483646;padding:18px}
+    .launcher{position:fixed;right:min(22px,5vw);bottom:24px;z-index:2147483645;box-shadow:0 4px 20px #1233;padding:12px 18px;width:max-content;max-width:90vw}
+    .launcher,header.head{cursor:grab;touch-action:none;user-select:none}
+    .launcher.dragging,header.head.dragging{cursor:grabbing}
+    header.head strong{display:flex;align-items:center;gap:9px}
+    .panel{position:fixed;right:22px;bottom:min(80px,20vh);width:min(600px,calc(100vw - 24px));max-height:80vh;overflow:auto;background:#fff;border:1px solid #d5dfeb;border-radius:14px;box-shadow:0 14px 60px #10203940;z-index:2147483646;padding:18px}
     .head,.bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.head strong{font-size:19px}.tabs{display:flex;gap:7px;flex-wrap:wrap;margin:14px 0}.selected{background:#e8efff;color:#225bd6}
     .muted{color:#61728c;font-size:12px;white-space:pre-line}.notice{background:#fff3d9;border-radius:7px;padding:8px;margin:10px 0;white-space:pre-wrap}
     .card{border:1px solid #e0e7f0;border-radius:10px;padding:12px;margin:10px 0;overflow-wrap:anywhere}.success{border-color:#8cca9f;background:#f2fcf5}
@@ -931,7 +1099,7 @@
     .section-title + .muted{margin:0 0 10px}.section-footer{border-top:1px solid #e1e8f2;padding-top:12px;margin-top:12px}.section-footer button{width:100%;padding:9px}.picker-title{color:#4d5f7a;font-size:12px}
     .region-handle{display:flex;align-items:center;gap:10px;min-height:30px;font-variant-numeric:tabular-nums}
     .ordered:not(:only-child) .region-handle{cursor:grab;touch-action:none;user-select:none}
-    .ordered:not(:only-child) .region-handle::before{content:'';width:12px;height:18px;background:radial-gradient(circle,#7085a6 1.5px,transparent 1.7px) 0 0/6px 6px}
+    header.head strong::before,.ordered:not(:only-child) .region-handle::before{flex:none;content:'';width:12px;height:18px;background:radial-gradient(circle,#7085a6 1.5px,transparent 1.7px) 0 0/6px 6px}
     .region-order .ordered:not(:only-child):hover{outline:1px solid #c0d4fc}
     .region-order .ordered.dragging{position:relative;z-index:1;box-shadow:0 4px 14px #18325d30;outline:2px solid #4675dc;background:#edf4ff;color:#1949b4}
     .region-order .ordered.dragging .region-handle{cursor:grabbing}
@@ -939,7 +1107,12 @@
     .instance-option{background:#fff;border:1px solid #e1e8f2;border-radius:9px;padding:10px;gap:4px}.instance-detail{display:flex;flex-direction:column;gap:3px;min-width:0}.instance-meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px}.state-badge{border-radius:5px;padding:1px 7px;background:#edf1f6;color:#61728c}.state-running{background:#e5f6eb;color:#18723b}.state-shutdown{background:#fdebed;color:#b32939}.driver-choices{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;margin:10px 0}.driver-choices label.check{display:flex;align-items:center;gap:8px;margin:0;padding:8px 10px;min-height:38px;background:#fff;border:1px solid #d5dfeb;border-radius:7px;font-variant-numeric:tabular-nums}.driver-choices input[type=checkbox]{flex:none;margin:0}.driver-choices label:has(input:checked){background:#e8efff;border-color:#a7bff5}
   `);
   const panel = el('section', { class: 'panel', hidden: true });
-  const launcher = button('AutoDL 抢卡', () => { panel.hidden = !panel.hidden; renderTasks(); }, 'launcher primary');
+  const launcher = button('AutoDL 抢卡', () => {
+    panel.hidden = !panel.hidden;
+    renderTasks();
+    if (!panel.hidden) panelPosition.restore();
+  }, 'launcher primary');
+  launcher.title = '点击展开或收起，拖动调整位置';
   const noticeBox = el('div', { class: 'notice', hidden: true });
   function notice(text) { noticeBox.textContent = text; noticeBox.hidden = !text; }
   const statusLine = el('div', { class: 'muted' });
@@ -955,10 +1128,14 @@
     const b = button(title, () => show(name)); b.dataset.name = name; tabs.append(b);
     views[name] = el('div', { hidden: name !== 'tasks' });
   }
-  panel.append(el('div', { class: 'top' },
-    el('header', { class: 'head' }, el('strong', {}, `${NAME} v${VERSION}`), button('收起', () => { panel.hidden = true; })),
+  const header = el('header', { class: 'head' }, el('strong', { title: '拖动标题栏移动面板' }, `${NAME} v${VERSION}`),
+    el('div', { class: 'row' }, button('重置位置', () => { launcherPosition.reset(); panelPosition.reset(); }),
+      button('收起', () => { panel.hidden = true; })));
+  panel.append(el('div', { class: 'top' }, header,
     el('div', { class: 'muted' }, '普通容器实例 · 按量计费 · 保持本页面打开'), statusLine, noticeBox, tabs), ...Object.values(views));
   root.append(style, panel, launcher);
+  const launcherPosition = floatingPosition(launcher, launcher, 'launcher');
+  const panelPosition = floatingPosition(panel, header, 'panel');
   function renderTasks() {
     const s = read(), account = session().account;
     const current = s.tasks.filter(t => t.account === account);
@@ -1168,22 +1345,102 @@
       k?.enabled && !k.cycle && k.nextAt > 0 && '下次检查 ' + new Date(k.nextAt).toLocaleString()].filter(Boolean).join(' · ');
   }
 
-  // 拖动时只预览位置，松开才改优先级。取消和失去指针捕获时恢复原顺序。
-  function regionDrag(list, move) {
+  // 入口、面板和地区排序共用捕获与取消逻辑，只有正常松开才提交。
+  function bindDrag(handle, start) {
     let cancel;
-    list.addEventListener('pointerdown', event => {
-      if (cancel || !event.isPrimary || event.button !== 0 || list.children.length < 2) return;
+    handle.addEventListener('pointerdown', event => {
+      if (cancel || !event.isPrimary || event.button !== 0) return;
+      const drag = start(event);
+      if (!drag) return;
+      const { pointerId } = event;
+      handle.setPointerCapture(pointerId);
+      function preview(e) {
+        if (e.pointerId === pointerId) drag.preview(e);
+      }
+      function finish(e) {
+        if (e.pointerId !== pointerId) return;
+        if (e.type === 'pointerup') preview(e);
+        end(e.type === 'pointerup');
+      }
+      function escape(e) {
+        if (e.key === 'Escape') { e.stopPropagation(); cancel(); }
+      }
+      function end(commit) {
+        window.removeEventListener('keydown', escape, true);
+        window.removeEventListener('blur', cancel);
+        handle.onpointermove = handle.onpointerup = handle.onpointercancel = handle.onlostpointercapture = null;
+        if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
+        cancel = null;
+        drag.finish(commit);
+      }
+      cancel = () => end(false);
+      handle.onpointermove = preview;
+      handle.onpointerup = handle.onpointercancel = handle.onlostpointercapture = finish;
+      window.addEventListener('keydown', escape, true);
+      window.addEventListener('blur', cancel);
+    });
+    return () => cancel?.();
+  }
+  function floatingPosition(node, handle, name) {
+    const key = KEY + '-position-' + name;
+    let saved = GM_getValue(key, null), moved = false;
+    function place(x, y) {
+      const box = node.getBoundingClientRect();
+      const viewport = document.compatMode === 'BackCompat' ? document.body : document.documentElement;
+      const left = Math.max(0, Math.min(x, viewport.clientWidth - box.width));
+      const top = Math.max(0, Math.min(y, viewport.clientHeight - box.height));
+      node.style.inset = `${top}px auto auto ${left}px`;
+      return { x: left, y: top };
+    }
+    function restore() {
+      if (node.hidden || handle.classList.contains('dragging')) return;
+      if (Number.isFinite(saved?.x) && Number.isFinite(saved?.y)) place(saved.x, saved.y);
+      else node.style.removeProperty('inset');
+    }
+    bindDrag(handle, event => {
+      if (handle !== node && event.target.closest('button')) return;
+      moved = false;
+      const origin = node.getBoundingClientRect();
+      let position;
+      return {
+        preview(e) {
+          const dx = e.clientX - event.clientX, dy = e.clientY - event.clientY;
+          if (!moved && Math.hypot(dx, dy) < 5) return;
+          moved = true;
+          handle.classList.add('dragging');
+          position = place(origin.left + dx, origin.top + dy);
+        },
+        finish(commit) {
+          handle.classList.remove('dragging');
+          if (commit && moved) save(position);
+          else restore();
+        }
+      };
+    });
+    if (handle === node) handle.addEventListener('click', e => {
+      if (moved && e.detail) { e.preventDefault(); e.stopImmediatePropagation(); }
+    }, true);
+    window.addEventListener('resize', restore);
+    new ResizeObserver(restore).observe(node);
+    restore();
+    function save(position) {
+      saved = position;
+      GM_setValue(key, position);
+    }
+    return { restore, reset() { save(null); restore(); } };
+  }
+  function regionDrag(list, move) {
+    return bindDrag(list, event => {
+      if (list.children.length < 2) return;
       const handle = event.target.closest('.region-handle');
       if (!handle) return;
       const row = handle.parentElement, rows = [...list.children], from = rows.indexOf(row);
-      const { pointerId, clientY } = event;
-      list.setPointerCapture(pointerId);
+      const { clientY } = event;
       const positions = rows.map(r => r.getBoundingClientRect().top);
       const scrollTop = panel.scrollTop;
       let to = from;
       row.classList.add('dragging');
       function preview(e) {
-        if (e.pointerId !== pointerId) return;
         const y = positions[from] + e.clientY - clientY + panel.scrollTop - scrollTop;
         to = positions.reduce((best, top, i) => Math.abs(top - y) < Math.abs(positions[best] - y) ? i : best, from);
         rows.forEach((r, i) => {
@@ -1192,30 +1449,13 @@
           r.style.transform = 'translateY(' + (top - positions[i]) + 'px)';
         });
       }
-      function finish(e) {
-        if (e.pointerId !== pointerId) return;
-        if (e.type === 'pointerup') preview(e);
-        cancel();
-        if (e.type === 'pointerup') move(from, to);
-      }
-      function escape(e) {
-        if (e.key === 'Escape') { e.stopPropagation(); cancel(); }
-      }
-      cancel = () => {
-        window.removeEventListener('keydown', escape, true);
-        window.removeEventListener('blur', cancel);
-        list.onpointermove = list.onpointerup = list.onpointercancel = list.onlostpointercapture = null;
-        if (list.hasPointerCapture(pointerId)) list.releasePointerCapture(pointerId);
+      function finish(commit) {
         row.classList.remove('dragging');
         rows.forEach(r => r.style.removeProperty('transform'));
-        cancel = null;
-      };
-      list.onpointermove = preview;
-      list.onpointerup = list.onpointercancel = list.onlostpointercapture = finish;
-      window.addEventListener('keydown', escape, true);
-      window.addEventListener('blur', cancel);
+        if (commit) move(from, to);
+      }
+      return { preview, finish };
     });
-    return () => cancel?.();
   }
   function orderedPicker(title, onChange = () => {}, { dragRegions = false } = {}) {
     const selected = [], available = el('div', { class: 'picks' });
@@ -1494,7 +1734,7 @@
     const enc = new TextEncoder(), nonce = uid();
     const key = await crypto.subtle.importKey('raw', enc.encode(binding.key),
       { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
-    const data = JSON.stringify({ client: binding.client, account: binding.account, sentAt: Date.now(), prepareV1: true, ...payload });
+    const data = JSON.stringify({ client: binding.client, account: binding.account, sentAt: Date.now(), prepareV1: true, cloneV1: true, ...payload });
     const bytes = (type, text) => enc.encode(type + '\n' + nonce + '\n' + text);
     const signature = await crypto.subtle.sign('HMAC', key, bytes('request', data));
     const hex = Array.from(new Uint8Array(signature), x => x.toString(16).padStart(2, '0')).join('');
@@ -1524,77 +1764,23 @@
       images: [...base, ...personal]
     };
   }
-  const mcpDone = s => !s?.id || ['cancelled', 'stopped', 'review'].includes(s.phase);
   async function syncMcp(account, pairing) {
     const link = pairing || GM_getValue(mcpKey, null);
     if (!link || link.account !== account || !session().token) {
       mcpInfo.textContent = '当前账号未连接 MCP'; return;
     }
-    const save = () => GM_setValue(mcpKey, link);
-    let reply;
-    try {
-      // 就绪报告只在本轮核对实例后发出，休眠恢复时不重放。
-      reply = await mcpRequest(link, { activeId: link.state?.id, report: link.report });
-      if (session().account !== account) return;
-      if (pairing) save();
-      mcpInfo.textContent = '已连接本地 MCP，等待任务';
-      if (reply.cleared && reply.cleared === link.state?.id) {
-        delete link.state; delete link.job; delete link.report; save();
-      }
-      if (reply.review && reply.review === link.state?.id) {
-        link.state.phase = 'review';
-        link.state.message = '请到控制台核实实例与费用';
-        save();
-      }
-      if (!reply.job && reply.catalog && mcpDone(link.state) && !reply.review) {
-        const catalog = await readMcpCatalog(account);
-        if (account !== session().account) return;
-        reply = await mcpRequest(link, { catalog });
-      }
-    } catch (e) {
-      mcpInfo.textContent = e.message;
-      // 后台意外退出时，已受理的任务仍由浏览器按原时限核对并关机。禁止离线发起新订单。
-      if (pairing || !link.state?.requestedAt || mcpDone(link.state)) return;
-      reply = { job: { ...link.job, action: link.state.stop ? 'stop' : 'hold', allowCreate: false } };
-    }
-    const job = reply.job;
-    if (!job) {
-      if (link.state?.phase === 'review') mcpInfo.textContent = '需核对 · ' + link.state.message;
-      else if (mcpDone(link.state)) { delete link.job; delete link.state; delete link.report; save(); }
-      return;
-    }
-    if (link.state?.id !== job.id && !mcpDone(link.state)) {
-      mcpInfo.textContent = '本轮任务尚未收尾，请核对实例'; return;
-    }
-    if (link.state?.id !== job.id) link.state = {};
-    link.job = job;
-    delete link.report;
-    try {
-      const confirmOrder = async () => {
-        const current = await mcpRequest(link, { activeId: job.id });
-        return session().account === account && current.job?.id === job.id && current.job.stage === job.stage &&
-          current.job.action === 'acquire';
-      };
-      const advance = job => advanceMcp({ job, state: link.state, account, api, save, read, confirmOrder });
-      const report = await advance(job);
-      if (report.phase === 'ready') {
-        const next = await mcpRequest(link, { activeId: job.id, report });
-        if (next.job?.id === job.id && next.job.stage === job.stage && next.job.action === 'stop')
-          link.report = await advance(next.job);
-      } else link.report = report;
-      save();
-      mcpInfo.textContent = job.name + ' · ' + link.state.message;
-    } catch {
-      save();
-      mcpInfo.textContent = 'MCP 实例核对失败，稍后重试';
-    }
+    const messages = await syncMcpSlots(link, {
+      api, read, save: () => GM_setValue(mcpKey, link), valid: () => session().account === account,
+      request: payload => mcpRequest(link, payload), catalog: () => readMcpCatalog(account)
+    });
+    mcpInfo.textContent = messages.join(' ｜ ') || '已连接本地 MCP，等待任务';
   }
 
   const mcpInfo = el('div', { class: 'status', role: 'status' }, '未连接 MCP');
   const controlMcp = action => safeAction(() => navigator.locks.request(KEY + '-runner', async () => {
     const { account, token } = session(), old = GM_getValue(mcpKey, null);
     if (action === 'sync') return syncMcp(account);
-    if (!mcpDone(old?.state)) throw new Error('请先通过 Codex 结束当前任务并核实关机');
+    if (mcpBusy(old)) throw new Error('请先通过 Codex 结束当前任务并核实关机');
     if (action === 'disconnect') {
       GM_setValue(mcpKey, null);
       mcpInfo.textContent = '已断开，未取消本地队列'; return;
@@ -1637,6 +1823,18 @@
       if (server.checked) await sendServer(sendKey.value.trim(), `${NAME}测试`, 'Server酱可选通知已连接');
       notice('测试提醒已发送');
     }))));
-  show('tasks'); loop();
+  // 后台标签页的 setTimeout 链会被浏览器密集节流到分钟级，导致 MCP 心跳超时。
+  // 用 Blob Web Worker 提供 8 秒心跳（Worker 计时不受页面节流影响），多标签页仍由 runner 锁互斥。
+  function startHeartbeat() {
+    const kick = () => { try { loop(); } catch { /* 下一拍继续 */ } };
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) kick(); });
+    window.addEventListener('focus', kick);
+    try {
+      const url = URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), 8000);'], { type: 'application/javascript' }));
+      const worker = new Worker(url);
+      worker.onmessage = kick;
+    } catch { /* 无法创建 Worker 时沿用 loop 内部 setTimeout 兜底 */ }
+  }
+  show('tasks'); loop(); startHeartbeat();
   if (session().token) { autoLoad('regions', loadRegions, 0); autoLoad('instances', loadInstances, 0); }
 })();

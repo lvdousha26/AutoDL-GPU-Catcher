@@ -1,7 +1,7 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { advanceMcp, ApiError, Engine, fresh, setKeeper } = require('../autodl-helper.user.js');
+const { advanceMcp, ApiError, Engine, fresh, setKeeper, clonePayload } = require('../autodl-helper.user.js');
 
 const now = Date.parse('2026-12-01T10:00:00+08:00');
 const iso = t => new Date(t).toISOString();
@@ -30,14 +30,190 @@ function fixture(target = existing) {
       return advanceMcp({ state, api, job: { ...job, action, allowCreate }, account: f.account, confirmOrder: async () => !f.cancelled,
         now: () => f.time, read: () => normal, save: () => { f.state = structuredClone(state); } });
     },
-    running(overrides = {}) {
-      rows[0] = { uuid: 'created', machine_id: 'm1', name: 'ADLH-MCP-' + job.id, ...rows[0],
+    running(overrides = {}, index = 0) {
+      rows[index] = { uuid: 'created', machine_id: 'm1', name: 'ADLH-MCP-' + job.id, ...rows[index],
         status: 'running', start_mode: 'gpu', started_at: { Valid: true, Time: iso(f.time) },
         proxy_host: 'connect.example.autodl.com', ssh_port: '12345', ssh_password: 'never-persist', ...overrides };
     }
   };
   return f;
 }
+
+const GiB = 1024 ** 3;
+function cloneFixture() {
+  const { image, regions, ...config } = create().config;
+  const f = fixture({ kind: 'clone', sourceUuid: 'source', config });
+  const region_sign = regions[0].signs[0];
+  f.rows.push({ uuid: 'source', status: 'shutdown', stopped_at: iso(now - 360000), machine_id: 1,
+    region_sign, req_gpu_amount: 1, expand_data_disk_size: 0 });
+  f.api.snapshot = async () => ({ instance_uuid: 'source', image: { image_type: 'public', image_name: image.uuid },
+    machine_info_snapshot: { gpu_name: 'RTX 3090', max_instance_disk_size: 50 * GiB } });
+  f.api.regions = async () => [{ region_sign, region_name: regions[0].name, visible: 'all', used_for: 'all' }];
+  f.machine = { machine_id: 2, region_sign, gpu_name: 'RTX 4090', gpu_idle_num: 1, cpu_per_gpu: 8,
+    max_instance_disk_size: 50 * GiB, max_data_disk_expand_size: 100 * GiB };
+  f.api.machines = async () => [f.machine];
+  f.api.clone = async (task, machine) => {
+    f.effects.push(['clone', task.sourceUuid, machine.machine_id]);
+    return 'created';
+  };
+  f.copy = status => f.running({ machine_id: '2', additional_info: { copy_data_disk_after_clone_status: status } }, 1);
+  return f;
+}
+
+test('MCP 克隆只接受关机且无冲突的普通源实例，不允许替换地区、镜像或跳过限价', async () => {
+  for (const change of [
+    f => { f.rows[0].status = 'running'; },
+    f => { f.rows[0].status = 'shutdown_by_running_error'; },
+    f => { delete f.rows[0].machine_id; },
+    f => { f.job.target.sourceUuid = f.rows[0].uuid = 'pro-source'; },
+    f => setKeeper(f.normal, f.account, ['source'], 13),
+    f => f.normal.tasks.push({ account: f.account, status: 'active', instanceUuid: 'source' }),
+    f => { f.job.target.config.image = create().config.image; },
+    f => { f.job.target.config.regions = create().config.regions; },
+    f => { f.job.target.config.maxGpuPriceYuan = 0; }
+  ]) {
+    const f = cloneFixture();
+    change(f);
+    assert.equal((await f.run()).phase, 'review', String(change));
+    assert.deepEqual(f.effects, []);
+  }
+});
+
+test('MCP 克隆排除同主机、跨地区、超额扩容及 CPU 不足的候选，按实际报价筛选', async () => {
+  const f = cloneFixture();
+  Object.assign(f.job.target.config, { minGpuPriceYuan: 1.5, minCpuCores: 8 });
+  f.api.machines = async () => [
+    { machine_id: '1' }, { region_sign: 'other' }, { max_instance_disk_size: 49 * GiB }, { cpu_per_gpu: 7 }
+  ].map(m => ({ ...f.machine, ...m }));
+  const quotes = [];
+  f.api.quote = async (_, m) => { quotes.push(m.machine_id); return { gpuHourlyMilli: m.price }; };
+  await f.run();
+  assert.deepEqual(quotes, []);
+  assert.deepEqual(f.effects, []);
+  f.api.machines = async () => [1499, 2001, 2000].map((price, i) => ({ ...f.machine, price, machine_id: 2 + i }));
+  await f.run();
+  assert.deepEqual(quotes, [2, 3, 4]);
+  assert.deepEqual(f.effects, [['clone', 'source', 4]]);
+});
+
+test('MCP 克隆按授权上限筛选，只为容纳源盘的缺口扩容，报价和下单容量一致', async () => {
+  const f = cloneFixture(), disks = [];
+  f.job.target.config.expandGb = 10;
+  f.machine.max_instance_disk_size = 47 * GiB;
+  f.api.quote = async (task, machine) => {
+    disks.push(clonePayload(task, machine).price_info.expand_data_disk);
+    return { gpuHourlyMilli: 2000 };
+  };
+  f.api.clone = async (task, machine) => {
+    disks.push(clonePayload(task, machine).instance_info.expand_data_disk);
+    return 'created';
+  };
+  await f.run();
+  assert.deepEqual(disks, [3 * GiB, 3 * GiB]);
+});
+
+test('MCP 克隆报价后源机已启动或任务被取消则不发订单，也不关闭源机', async () => {
+  for (const change of [f => { f.rows[0].status = 'running'; }, f => { f.cancelled = true; }]) {
+    const f = cloneFixture();
+    f.api.quote = async () => { change(f); return { gpuHourlyMilli: 2000 }; };
+    await f.run();
+    assert.deepEqual(f.effects, []);
+    assert.ok(!f.state.requestedAt);
+  }
+});
+
+test('MCP 克隆响应丢失不重购，按标记找回副本，复制超过启动时限后仍等数据盘成功才交付 SSH', async () => {
+  const f = cloneFixture();
+  f.job.runMs = 600000;
+  f.api.clone = async () => { f.effects.push('clone'); throw new ApiError('超时', 'NetworkError', true); };
+  await f.run();
+  await f.run();
+  f.copy('Pending');
+  const pending = await f.run();
+  assert.equal(pending.phase, 'waiting');
+  assert.equal(pending.boot, now);
+  assert.equal(pending.uuid, 'created');
+  assert.equal(pending.host, undefined);
+  assert.equal(pending.port, undefined);
+  f.time += 310000;
+  assert.equal((await f.run('hold')).phase, 'waiting');
+  f.rows[1].additional_info.copy_data_disk_after_clone_status = 'Succeed';
+  const ready = await f.run('hold');
+  assert.equal(ready.phase, 'ready');
+  assert.equal(ready.uuid, 'created');
+  assert.equal(ready.port, 12345);
+  assert.deepEqual(f.effects, ['clone']);
+});
+
+test('MCP 克隆期间保活不能占用源机，MCP 自身仍可继续抢卡', async t => {
+  const f = cloneFixture();
+  globalThis.GM_getValue = () => ({ state: f.state });
+  t.after(() => { delete globalThis.GM_getValue; });
+  await f.run();
+  assert.throws(() => setKeeper(f.normal, f.account, ['source'], 13), /保活/);
+  assert.deepEqual(f.effects, [['clone', 'source', 2]]);
+});
+
+test('MCP 克隆首次启动超过三分钟按抢卡期限核对，取消后迟到的副本也能收尾', async () => {
+  for (const scenario of ['slow', 'expired', 'cancelled']) {
+    const f = cloneFixture();
+    await f.run();
+    if (scenario === 'cancelled') {
+      await f.run('stop');
+      f.time += 181000;
+      f.rows.push({ uuid: 'created', name: 'ADLH-MCP-' + f.job.id, machine_id: '2', status: 'creating' });
+      assert.equal((await f.run('stop')).phase, 'stopping');
+      f.time += 9000;
+    } else f.time += scenario === 'expired' ? 310000 : 181000;
+    f.copy('Success');
+    const report = await f.run();
+    assert.equal(report.phase, scenario === 'slow' ? 'ready' : 'stopping');
+    const actions = [['clone', 'source', 2]];
+    if (scenario !== 'slow') actions.push(['off', 'created', f.account]);
+    assert.deepEqual(f.effects, actions);
+  }
+});
+
+test('MCP 克隆在核实源机时收到撤单，不发出付费请求', async () => {
+  const f = cloneFixture(), list = f.api.instances;
+  let reads = 0;
+  f.api.instances = () => {
+    if (++reads === 2) f.cancelled = true;
+    return list();
+  };
+  await f.run();
+  assert.equal(reads, 2);
+  assert.equal((await f.run('stop')).phase, 'cancelled');
+  assert.deepEqual(f.effects, []);
+});
+
+test('MCP 克隆复制失败、取消或超时，只向已核实的副本请求一次关机', async () => {
+  for (const reason of ['failed', 'stop', 'timeout']) {
+    const f = cloneFixture();
+    await f.run();
+    f.copy('Running');
+    assert.equal((await f.run()).phase, 'waiting');
+    if (reason === 'timeout') f.time += f.job.runMs;
+    if (reason === 'failed') f.rows[1].additional_info.copy_data_disk_after_clone_status = 'Failed';
+    assert.equal((await f.run(reason === 'stop' ? 'stop' : 'hold')).phase, 'stopping', reason);
+    await f.run('stop');
+    f.time += 1000;
+    Object.assign(f.rows[1], { status: 'shutdown', stopped_at: iso(f.time) });
+    assert.equal((await f.run('stop')).phase, 'stopped');
+    assert.deepEqual(f.effects, [['clone', 'source', 2], ['off', 'created', f.account]]);
+  }
+});
+
+test('MCP 克隆返回源 UUID 时禁止接管，即使名称与目标主机都匹配也不关源机', async () => {
+  for (const uuid of ['source', 'SOURCE']) {
+    const f = cloneFixture();
+    f.api.clone = async () => uuid;
+    assert.equal((await f.run()).phase, 'review');
+    f.running({ machine_id: '2', stopped_at: null });
+    assert.equal((await f.run('stop')).phase, 'review');
+    assert.deepEqual(f.effects, []);
+  }
+});
 
 function prepareFixture(target) {
   const f = fixture(target);
@@ -260,15 +436,111 @@ test('保活、抢卡、已运行实例、其他账号和任务身份不匹配�
   }
 });
 
-test('只有明确未受理才允许重试原实例开机，未知请求不得重放', async () => {
-  for (const uncertain of [true, false]) {
-    const f = fixture(), powerOn = f.api.powerOn;
-    f.api.powerOn = () => { throw new ApiError('开机失败', 'MachineGpuNumUpdateFailed', uncertain); };
-    await f.run();
+const inventoryCode = 'MachineGpuNumUpdateFailed';
+function rejectPowerOnce(f, error, running = false) {
+  const powerOn = f.api.powerOn;
+  f.api.powerOn = async (...args) => {
     f.api.powerOn = powerOn;
-    await f.run();
-    assert.equal(f.effects.length, uncertain ? 0 : 1);
+    await powerOn(...args);
+    if (running) f.running({ start_mode: f.job.stage === 'prepare' ? 'non_gpu' : 'gpu' });
+    throw error;
+  };
+}
+
+test('只有明确库存不足才在 15 秒后重试开机，无卡准备与 GPU 均可在退避期间取消', async () => {
+  for (const make of [fixture, prepareFixture]) for (const cancel of [false, true]) {
+    const f = make();
+    rejectPowerOnce(f, new ApiError('never-forward', inventoryCode, false));
+    const first = await f.run();
+    assert.equal(first.phase, 'waiting');
+    assert.equal(f.state.requestedAt, undefined);
+    assert.doesNotMatch(JSON.stringify([first, f.state]), /never-forward/);
+    f.time += 14_999;
+    assert.equal((await f.run()).phase, 'waiting');
+    assert.equal(f.effects.length, 1);
+    if (cancel) assert.equal((await f.run('stop')).phase, 'cancelled');
+    f.time++;
+    assert.equal((await f.run()).phase, cancel ? 'cancelled' : 'waiting');
+    assert.equal(f.effects.length, cancel ? 1 : 2);
+    if (!cancel) {
+      assert.deepEqual(f.effects[1], f.effects[0]);
+      assert.equal(f.state.requestedAt, f.time);
+      assert.equal(f.state.accepted, true);
+    }
   }
+});
+
+test('其他开机错误立即人工核对，保留申请且不转发错误原文，不因关机或运行中重发或接管', async () => {
+  const errors = [
+    new ApiError('never-forward', inventoryCode, true),
+    new ApiError('never-forward', inventoryCode, null),
+    Object.assign(new Error('never-forward'), { code: inventoryCode, uncertain: false }),
+    new ApiError('never-forward', 'NetworkError', true),
+    ...['TORecharge', 'TORealName', 'AuthorizeFailed', 'AccountChanged', 'HTTP401', 'HTTP403', 'Other'].map(code =>
+      new ApiError('never-forward', code, false))
+  ];
+  for (const make of [fixture, prepareFixture]) for (const error of errors) for (const running of [false, true]) {
+    const f = make();
+    rejectPowerOnce(f, error, running);
+    for (const action of ['acquire', 'acquire', 'stop']) {
+      const report = await f.run(action);
+      assert.equal(report.phase, 'review', error.code);
+      assert.equal(report.host, undefined);
+      assert.equal(f.state.requestedAt, now);
+      assert.ok(!f.state.accepted && !f.state.boot);
+      assert.doesNotMatch(JSON.stringify([report, f.state]), /never-forward|never-persist/);
+      f.time += 31_000;
+    }
+    assert.equal(f.effects.length, 1);
+  }
+});
+
+test('刷新后开机申请缺少受理记录，即便取消或查询失败也立即人工核对', async () => {
+  for (const make of [fixture, prepareFixture]) for (const action of ['acquire', 'hold', 'stop']) {
+    const f = make();
+    let saved;
+    f.api.powerOn = async () => { saved = structuredClone(f.state); };
+    await f.run();
+    f.state = saved; // 模拟已持久化请求但未收到响应时刷新。
+    f.time += 31_000;
+    if (action === 'hold') f.api.instances = async () => { throw Error('查询失败'); };
+    if (action === 'stop') f.running({ start_mode: f.job.stage === 'prepare' ? 'non_gpu' : 'gpu' });
+    assert.equal((await f.run(action)).phase, 'review');
+    assert.equal(f.state.requestedAt, now);
+    assert.ok(!f.state.accepted && !f.state.boot);
+    assert.deepEqual(f.effects, []);
+  }
+});
+
+test('实例运行但未分配 SSH 地址时保持等待，拿到有效端点后才报告 ready', async () => {
+  const f = fixture();
+  await f.run();
+  f.running({ proxy_host: null, ssh_port: null });
+  f.api.snapshot = async () => ({ instance_uuid: 'existing' });
+  const pendingReport = await f.run();
+  assert.equal(pendingReport.phase, 'waiting');
+  assert.equal(pendingReport.host, undefined);
+  assert.match(pendingReport.message, /SSH 地址/);
+  f.rows[0].proxy_host = 'connect.example.autodl.com';
+  f.rows[0].ssh_port = 22345;
+  const ready = await f.run('hold');
+  assert.equal(ready.phase, 'ready');
+  assert.equal(ready.port, 22345);
+});
+
+test('克隆副本锁定 UUID 后名称或宿主机编号变化不误判人工核对', async () => {
+  const f = cloneFixture();
+  f.job.runMs = 600000;
+  await f.run();
+  f.copy('Pending');
+  f.rows[1].name = ''; // 平台未采用 46 字符标记名
+  f.rows[1].machine_id = '999'; // 复制完成后调度到了别的宿主机
+  const pendingReport = await f.run();
+  assert.equal(pendingReport.phase, 'waiting');
+  assert.equal(pendingReport.uuid, 'created');
+  assert.equal(pendingReport.boot, now);
+  f.rows[1].additional_info.copy_data_disk_after_clone_status = 'Succeed';
+  assert.equal((await f.run()).phase, 'ready');
 });
 
 test('旧启动时间即便在误差范围内，也不能早于最近一次关机', async () => {

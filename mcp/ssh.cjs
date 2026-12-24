@@ -18,7 +18,7 @@ function identityArgs() {
 
 function isEndpoint(host, port) {
   return typeof host === 'string' && host.length <= 253 &&
-    /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:seetacloud|autodl)\.com$/i.test(host) &&
+    /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:seetacloud|autodl)\.(?:com|pro)$/i.test(host) &&
     Number.isInteger(port) && port > 0 && port <= 65535;
 }
 
@@ -54,7 +54,10 @@ test -s "$dir/exit"
 printf '\\nAUTODL_EXIT=${id}:%s\\n' "$(cat "$dir/exit")" >&2`;
 }
 
-async function run({ id, host, port, command, timeoutMs, signal, onOutput = () => {} }) {
+const TRANSIENT_STDERR = /Connection refused|Connection closed|Connection timed out|Connection reset|kex_exchange_identification|banner exchange|Broken pipe|Operation timed out/i;
+const PERMANENT_STDERR = /Permission denied \(|Host key verification failed|Could not resolve hostname/i;
+
+async function run({ id, host, port, command, timeoutMs, signal, onOutput = () => {}, retryDelayMs = 4000 }) {
   if (!isEndpoint(host, port)) throw new Error('无效的 AutoDL SSH 地址或端口');
   if (typeof id !== 'string' || !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(id)) throw new Error('无效的作业 UUID');
   if (typeof command !== 'string' || !command.trim() || command.includes('\0')) throw new Error('无效的作业命令');
@@ -99,9 +102,14 @@ async function run({ id, host, port, command, timeoutMs, signal, onOutput = () =
       child.once('close', code => {
         stop.removeEventListener('abort', abort);
         if (code === 255 && launch) {
-          if (!offset && /Permission denied \(|Host key verification failed|Connection refused|Could not resolve hostname/i.test(receipt))
+          if (!offset && PERMANENT_STDERR.test(receipt))
             return reject(notStarted('SSH 建连失败，请核对公钥、主机和端口'));
+          if (!offset && TRANSIENT_STDERR.test(receipt))
+            return reject(Object.assign(notStarted('SSH 暂不可连接，稍后重试'), { retryable: true }));
           return resolve(null);
+        }
+        if (code === 255 && !launch && TRANSIENT_STDERR.test(receipt)) {
+          return reject(Object.assign(new Error('SSH 连接中断，稍后只读重连原作业'), { reattach: true }));
         }
         const match = receipt.trimEnd().match(/(?:^|\n)AUTODL_EXIT=([\da-f-]+):(\d{1,3})$/i);
         if (code !== 0 || !match || match[1] !== id || Number(match[2]) > 255) {
@@ -116,7 +124,43 @@ async function run({ id, host, port, command, timeoutMs, signal, onOutput = () =
   function interruption() {
     return new Error(timeout.aborted ? 'SSH 作业超时，远端状态待核对' : 'SSH 监控已取消，远端状态待核对');
   }
-  const result = await attempt(true) ?? await attempt(false);
+  const delay = ms => new Promise((resolve, reject) => {
+    if (stop.aborted) return reject(interruption());
+    const timer = setTimeout(done, ms);
+    function done() { stop.removeEventListener('abort', onAbort); resolve(); }
+    function onAbort() { clearTimeout(timer); reject(interruption()); }
+    stop.addEventListener('abort', onAbort, { once: true });
+  });
+  // 实例刚进入 running 时容器 sshd 常未监听：对明确的传输前失败做有界重试。
+  // 一旦收到过任何远端输出或启动过会话，后续只走 attempt(false) 只读跟随原作业目录，绝不重发启动块。
+  const launchBudgetMs = Math.min(120_000, Math.max(0, timeoutMs - 1000));
+  const startedAt = Date.now();
+  let launched = false, result = null, attachDeadline = 0;
+  while (true) {
+    if (!launched) {
+      try {
+        result = await attempt(true);
+        launched = true;
+      } catch (err) {
+        if (!err.retryable || err.notStarted !== true) throw err;
+        if (offset > 0 || stop.aborted || Date.now() - startedAt >= launchBudgetMs) throw err;
+        await delay(retryDelayMs);
+        continue;
+      }
+    }
+    if (!result) {
+      if (!attachDeadline) attachDeadline = Math.min(Date.now() + 30_000, startedAt + timeoutMs - 1000);
+      try { result = await attempt(false); }
+      catch (err) {
+        if (err.reattach && !stop.aborted && Date.now() < attachDeadline) {
+          await delay(retryDelayMs);
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (result) break;
+  }
   const last = decoder.end();
   if (last) onOutput(last);
   return result;

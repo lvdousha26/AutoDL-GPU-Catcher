@@ -439,6 +439,25 @@ test('无折扣时使用平台原金额，克隆报价包含实际所需扩容',
   assert.equal(body.expand_data_disk, 150 * GB);
 });
 
+test('拒绝空报价与无效折扣，只有明确报零才能按零价处理', async () => {
+  const data = { discount_list: [] };
+  const api = new Api(() => ({ account: 'account', token: 'mock' }), async () => ({
+    ok: true, json: async () => ({ code: 'Success', data })
+  }));
+  const quote = () => api.quote(newTask('priced'), machine());
+  for (const value of [null, undefined, '', ' ', false, -1, NaN, Infinity]) {
+    data.origin_price = value;
+    await assert.rejects(quote, /报价/);
+    assert.equal(matchesPrice({ gpuHourlyMilli: value }, { gpuCount: 1, maxGpuPriceYuan: 2 }), false);
+  }
+  data.origin_price = '0';
+  assert.equal((await quote()).gpuHourlyMilli, 0);
+  for (const [origin_price, total_reduction] of [[null, 0], [5000, null], [1000, ''], [500, 600], [1000, -1]]) {
+    data.discount_list = [{ product_type: 'instance', origin_price, total_reduction }];
+    await assert.rejects(quote, /报价/);
+  }
+});
+
 test('折后单卡区间包含两端，支持单侧限制和等值匹配', () => {
   const c = { gpuCount: 2, minGpuPriceYuan: 1.8, maxGpuPriceYuan: 1.98 };
   for (const total of [3600, 3800, 3960]) assert.equal(matchesPrice({ gpuHourlyMilli: total }, c), true);

@@ -114,6 +114,28 @@ test('首次 SSH 登录明确遭拒无需重发，断线重查失败仍属结果
   assert.equal(calls.length, 3);
 });
 
+test('实例刚开机 sshd 未监听等瞬时错误自动重试，且只重试启动连接、不重放已启动会话', async t => {
+  const calls = mockSsh(t, [
+    { code: 255, err: 'ssh: connect to host: Connection refused' },
+    { code: 255, err: 'Connection closed by 198.18.0.1 port 12345' },
+    { code: 0, out: '完成\n', err: receipt(0) }
+  ]);
+  assert.deepEqual(await run({ ...job, retryDelayMs: 1 }), { exitCode: 0 });
+  assert.equal(calls.length, 3);
+  assert.ok(calls[1].input.length > 0 && calls[2].input.length > 0);
+
+  // 启动后传输中断且收到过输出：只能走只读 attach，绝不重发含启动块的 stdin
+  const dropCalls = mockSsh(t, [
+    { code: 255, out: 'abc' },
+    { code: 255, err: 'Connection closed by remote' },
+    { code: 0, err: receipt(0) }
+  ]);
+  assert.deepEqual(await run({ ...job, retryDelayMs: 1 }), { exitCode: 0 });
+  assert.equal(dropCalls.length, 3);
+  assert.equal(dropCalls[1].input, '');
+  assert.equal(dropCalls[2].input, '');
+});
+
 test('取消只停止 SSH 监控，不把断开连接当作作业退出', async t => {
   const calls = mockSsh(t, []);
   const controller = new AbortController();

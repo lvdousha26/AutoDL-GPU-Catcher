@@ -2,18 +2,22 @@
 
 [简体中文](README.md) | **English**
 
-![Version](https://img.shields.io/badge/version-1.4.0-2563eb)
+![Version](https://img.shields.io/badge/version-1.6.2-2563eb)
 
 A userscript for starting, creating and cloning AutoDL standard container instances when GPUs become available. Optional keepalive reduces the risk of losing stopped instances to AutoDL's retention limits.
 
+Drag the floating button to move it. Open the panel and drag its title bar to position it separately. Release to save, press Escape during a drag to cancel, or choose **重置位置** in the header to restore both defaults.
+
 ## Optional Codex MCP
 
-The [local MCP service](docs/CODEX-MCP.md) can queue a GPU startup or a new instance, run a foreground script or a series of commands over SSH, and shut down the same session. For a stopped instance, you can download and verify weights in a GPU-free session first. The queue waits for shutdown confirmation before requesting a GPU on the same instance. Pairing is off by default. Keep the AutoDL tab open and check the console after interruptions.
+MCP can clone a **stopped standard instance** onto another host in the same region. Set a per-GPU price limit. Paid disk expansion defaults to zero. The queue waits for the data disk copy to succeed before running commands and only shuts down the verified replica. Manual cloning in the panel retains its existing shutdown behavior.
+
+The [local MCP service](docs/CODEX-MCP.md) can queue a GPU startup or a new instance, run a foreground script or a series of commands over SSH, and shut down the same session. For a stopped instance, you can download and verify weights in a GPU-free session first. The queue waits for shutdown confirmation before requesting a GPU on the same instance. Set distinct `project` values to run up to three projects concurrently. Each can incur charges. Jobs within a project run in order. Pairing is off by default. Keep the AutoDL tab open and check the console after interruptions.
 
 ## Installation
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/) in Chrome or Edge.
-2. Copy the [local userscript](autodl-helper.user.js) from [INSTALL.html](INSTALL.html) and update the original entry in Tampermonkey.
+2. On Windows, extract the [v1.6.2 package](https://github.com/lvdousha26/AutoDL-GPU-Catcher/releases/download/v1.6.2/AutoDL-GPU-Catcher-v1.6.2.zip) and double-click **一键更新.cmd** (requires Node.js). Confirm the update in Tampermonkey. The local link expires after 30 minutes. [INSTALL.html](INSTALL.html) also offers a manual fallback.
 3. Sign in to the [AutoDL console](https://www.autodl.com/console/instance/list), refresh the page, and click **AutoDL 抢卡** in the bottom-right corner.
 
 To keep existing tasks and settings, update the original Tampermonkey entry. Avoid running two copies. If step 2 only shows source code, copy it into the existing entry or a new script in the Tampermonkey dashboard and press **Ctrl+S**.
